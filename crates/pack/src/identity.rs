@@ -370,10 +370,11 @@ fn cleanup_temporary_on_error(result: std::io::Result<()>, temporary: &Path) -> 
 
 fn sync_parent(path: &Path) -> Result<()> {
     #[cfg(unix)]
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
     {
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
         std::fs::File::open(parent)?.sync_all()?;
     }
     #[cfg(not(unix))]

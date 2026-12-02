@@ -1913,9 +1913,10 @@ impl BuildLock {
                     Error::Io(error)
                 }
             })?;
+        let lock = Self { path };
         writeln!(file, "{}", std::process::id())?;
         file.sync_all()?;
-        Ok(Self { path })
+        Ok(lock)
     }
 }
 

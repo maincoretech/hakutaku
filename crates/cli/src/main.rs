@@ -2,6 +2,7 @@ use hakutaku_core::{OpenPolicy, Package, ResourceBudget};
 use hakutaku_pack::{Identity, PackOptions, RuntimeKeyMaterial, pack_directory_with_progress};
 use lexopt::prelude::*;
 use std::ffi::OsString;
+use std::mem::DropGuard;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -191,9 +192,14 @@ fn segments_command(parser: &mut lexopt::Parser) -> Result<(), Box<dyn std::erro
 fn extract_command(parser: &mut lexopt::Parser) -> Result<(), Box<dyn std::error::Error>> {
     let arguments = package_arguments(parser)?;
     let output = required_path(arguments.output.clone(), "--output")?;
+    let package = open_package(&arguments)?;
     std::fs::create_dir_all(&output)?;
     let output = output.canonicalize()?;
-    let package = open_package(&arguments)?;
+    let mut created = DropGuard::new(Vec::new(), |paths: Vec<PathBuf>| {
+        for path in paths {
+            let _ = std::fs::remove_file(path);
+        }
+    });
     for asset in package.list_assets()? {
         let target = safe_extraction_target(&output, &asset.path)?;
         let mut source = package.asset(&asset.path)?.cursor();
@@ -201,8 +207,10 @@ fn extract_command(parser: &mut lexopt::Parser) -> Result<(), Box<dyn std::error
             .write(true)
             .create_new(true)
             .open(&target)?;
+        created.push(target);
         std::io::copy(&mut source, &mut destination)?;
     }
+    DropGuard::dismiss(created);
     println!("extracted to {}", output.display());
     Ok(())
 }
@@ -380,6 +388,71 @@ mod tests {
     fn pack_help_does_not_require_publisher_inputs() {
         assert!(run_from(["pack", "--help"]).is_ok());
         assert!(run_from(["pack", "-h"]).is_ok());
+    }
+
+    #[test]
+    fn extraction_can_retry_after_installing_a_deferred_segment() {
+        let root = scratch("extract-retry");
+        let assets = root.join("assets");
+        let release = root.join("release");
+        let output = root.join("output");
+        let key = root.join("runtime.key");
+        std::fs::create_dir_all(assets.join("dlc")).unwrap();
+        std::fs::write(assets.join("base.txt"), "base").unwrap();
+        std::fs::write(assets.join("dlc/bonus.txt"), "bonus").unwrap();
+        let identity = Identity::generate().unwrap();
+        identity.runtime_key_material().unwrap().save(&key).unwrap();
+        let mut options = PackOptions::new(&assets, &release);
+        options.deferred_prefixes.push("dlc".into());
+        hakutaku_pack::pack_directory(&options, &identity).unwrap();
+        let args = PackageArguments {
+            release: release.clone(),
+            output: Some(output.clone()),
+            keys: key.clone(),
+            minimum_release: None,
+        };
+        let deferred = open_package(&args)
+            .unwrap()
+            .list_segments()
+            .unwrap()
+            .into_iter()
+            .find(|segment| segment.availability == hakutaku_core::Availability::Deferred)
+            .unwrap();
+        let segment = release
+            .join("data")
+            .join(hakutaku_core::segment_file_name(deferred.id));
+        let offline = root.join("offline");
+        std::fs::rename(&segment, &offline).unwrap();
+        let extract = || {
+            run_from([
+                "extract",
+                "-p",
+                release.to_str().unwrap(),
+                "-k",
+                key.to_str().unwrap(),
+                "-o",
+                output.to_str().unwrap(),
+            ])
+        };
+        assert!(extract().is_err());
+        assert!(!output.join("base.txt").exists());
+        assert!(!output.join("dlc/bonus.txt").exists());
+        std::fs::rename(offline, segment).unwrap();
+        std::fs::write(output.join("dlc/bonus.txt"), "keep").unwrap();
+        assert!(extract().is_err());
+        assert_eq!(
+            std::fs::read(output.join("dlc/bonus.txt")).unwrap(),
+            b"keep"
+        );
+        assert!(!output.join("base.txt").exists());
+        std::fs::remove_file(output.join("dlc/bonus.txt")).unwrap();
+        extract().unwrap();
+        assert_eq!(std::fs::read(output.join("base.txt")).unwrap(), b"base");
+        assert_eq!(
+            std::fs::read(output.join("dlc/bonus.txt")).unwrap(),
+            b"bonus"
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

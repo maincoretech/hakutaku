@@ -591,12 +591,8 @@ impl eframe::App for App {
                             .show(ui, |ui| self.identity_tools(ui));
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
-                            if ui.checkbox(&mut self.workspace.incremental, "Reuse blocks")
-                                .on_hover_text("Reuse blocks from the last build. Off: rebuild everything.")
-                                .changed()
-                            {
-                                self.resources.clear_plan();
-                            }
+                            ui.checkbox(&mut self.workspace.incremental, "Reuse blocks")
+                                .on_hover_text("Reuse blocks from the last build. Off: rebuild everything.");
                             ui.separator();
                             let cached = self.workspace.incremental && self.workspace.development_cache;
                             let (icon, label, color, hint) = if cached {
@@ -642,23 +638,20 @@ impl App {
                 self.start_import(files);
             }
             let selected = self.selected_source();
-            if ui
-                .add_enabled(selected.is_some(), egui::Button::new("Replace…"))
-                .clicked()
-                && let Some((logical_path, target)) = selected.clone()
+            let replace = ui.add_enabled(selected.is_some(), egui::Button::new("Replace…"));
+            let reveal = ui.add_enabled(selected.is_some(), egui::Button::new("Reveal"));
+            if replace.clicked()
+                && let Some(path) = selected
                 && let Some(source) = rfd::FileDialog::new().pick_file()
             {
                 self.resources.pending_replace = Some(Replacement {
                     source,
-                    target,
-                    logical_path,
+                    target: Path::new(&self.workspace.assets).join(path),
+                    logical_path: path.to_owned(),
                 });
-            }
-            if ui
-                .add_enabled(selected.is_some(), egui::Button::new("Reveal"))
-                .clicked()
-                && let Some((_, path)) = selected
-                && let Err(error) = reveal_file(&path)
+            } else if reveal.clicked()
+                && let Some(path) = selected
+                && let Err(error) = reveal_file(&Path::new(&self.workspace.assets).join(path))
             {
                 self.status = format!("Reveal failed: {error}");
             }
@@ -966,16 +959,12 @@ impl App {
         }
     }
 
-    fn selected_source(&self) -> Option<(String, PathBuf)> {
-        let asset = self
-            .resources
-            .selected
-            .and_then(|index| self.resources.plan.as_ref()?.assets.get(index))?;
+    fn selected_source(&self) -> Option<&str> {
+        let index = self.resources.selected?;
+        self.resources.visible.binary_search(&index).ok()?;
+        let asset = self.resources.plan.as_ref()?.assets.get(index)?;
         asset.source_len?;
-        Some((
-            asset.path.clone(),
-            Path::new(&self.workspace.assets).join(&asset.path),
-        ))
+        Some(&asset.path)
     }
 
     fn status_bar(&self, ui: &mut egui::Ui) {
@@ -1596,7 +1585,9 @@ mod tests {
 
     #[test]
     fn resource_filter_preserves_asset_indices_and_refreshes_after_scan() {
-        let mut resources = Resources::default();
+        let mut app = App::new();
+        let resources = &mut app.resources;
+        resources.show_unchanged = false;
         let plan = ReleasePlan {
             assets: [
                 ("images/A.webp", AssetChange::Added),
@@ -1624,6 +1615,12 @@ mod tests {
         resources.update_filter();
         assert_eq!(resources.visible, [0]);
         assert_eq!(resources.selected, Some(2));
+        assert!(app.selected_source().is_none());
+        app.resources.search.clear();
+        app.resources.update_filter();
+        assert_eq!(app.selected_source(), Some("script/main.txt"));
+        let resources = &mut app.resources;
+        resources.search = "WEBP".into();
         resources.show_unchanged = true;
         resources.update_filter();
         assert_eq!(resources.visible, [0, 1]);

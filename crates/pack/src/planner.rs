@@ -68,7 +68,7 @@ pub fn plan_directory(options: &PackOptions, keys: &RuntimeKeyMaterial) -> Resul
             .ok_or_else(|| crate::Error::InvalidInput("input size overflow".into()))
     })?;
     let snapshot = options.output_directory.join("game.haku");
-    let package = if options.incremental && snapshot.is_file() {
+    let package = if snapshot.is_file() {
         let package = Package::open_directory(
             snapshot,
             options.output_directory.join("data"),
@@ -323,6 +323,9 @@ mod tests {
         std::fs::remove_file(input.join("remove.txt")).unwrap();
         std::fs::write(input.join("added.txt"), b"added").unwrap();
         let changed = plan_directory(&options, &keys).unwrap();
+        let mut full = options.clone();
+        full.incremental = false;
+        assert_eq!(plan_directory(&full, &keys).unwrap(), changed);
         let states = changed
             .assets
             .iter()
