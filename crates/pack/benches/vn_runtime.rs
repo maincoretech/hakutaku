@@ -94,6 +94,12 @@ fn run_scale(
     assert!(!gui_report.changed);
     assert_eq!(gui_plan.assets.len(), asset_count);
     let gui_elapsed = gui_started.elapsed();
+    let runtime_keys = identity.runtime_key_material()?;
+    let preview_started = Instant::now();
+    let preview = hakutaku_pack::plan_directory(&options, &runtime_keys)?;
+    let preview_elapsed = preview_started.elapsed();
+    assert_eq!(preview, gui_plan);
+
     let counters = Counters::default();
 
     counters.reset();
@@ -131,6 +137,7 @@ fn run_scale(
     let concurrent = interleaved_cursors(&package, &counters, voice_count)?;
 
     println!("Hakutaku VN benchmark: assets={asset_count}");
+    println!("preview_strict_ms={:.3}", milliseconds(preview_elapsed));
     println!(
         "gui_cached_pack_and_plan_ms={:.3}",
         milliseconds(gui_elapsed)

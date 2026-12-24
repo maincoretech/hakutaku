@@ -210,40 +210,40 @@ pub(crate) fn collect_files(root: &Path) -> Result<Vec<SourceFile>> {
 fn collect_directory(root: &Path, directory: &Path, files: &mut Vec<SourceFile>) -> Result<()> {
     for entry in std::fs::read_dir(directory)? {
         let entry = entry?;
-        let metadata = entry.file_type()?;
-        if metadata.is_symlink() {
+        let file_type = entry.file_type()?;
+        let host_path = entry.path();
+        if file_type.is_symlink() {
             return Err(Error::InvalidInput(format!(
                 "symbolic links are not package resources: {}",
-                entry.path().display()
+                host_path.display()
             )));
         }
-        if metadata.is_dir() {
-            collect_directory(root, &entry.path(), files)?;
-        } else if metadata.is_file() {
-            if is_hakutaku_key_file(entry.path())? {
+        if file_type.is_dir() {
+            collect_directory(root, &host_path, files)?;
+        } else if file_type.is_file() {
+            if is_hakutaku_key_file(&host_path)? {
                 return Err(Error::InvalidInput(format!(
                     "Hakutaku key material cannot be packaged as a resource: {}",
-                    entry.path().display()
+                    host_path.display()
                 )));
             }
-            let relative = entry
-                .path()
+            let relative = host_path
                 .strip_prefix(root)
-                .map_err(|_| Error::InvalidInput("resource escaped input root".into()))?
-                .to_path_buf();
-            let logical_path = relative
-                .components()
-                .map(|component| {
-                    component.as_os_str().to_str().ok_or_else(|| {
-                        Error::InvalidInput(format!("path is not UTF-8: {}", relative.display()))
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?
-                .join("/");
+                .map_err(|_| Error::InvalidInput("resource escaped input root".into()))?;
+            let mut logical_path = String::with_capacity(relative.as_os_str().len());
+            for component in relative.components() {
+                let component = component.as_os_str().to_str().ok_or_else(|| {
+                    Error::InvalidInput(format!("path is not UTF-8: {}", relative.display()))
+                })?;
+                if !logical_path.is_empty() {
+                    logical_path.push('/');
+                }
+                logical_path.push_str(component);
+            }
             validate_canonical_path(&logical_path)?;
             let metadata = entry.metadata()?;
             files.push(SourceFile {
-                host_path: entry.path(),
+                host_path,
                 logical_path,
                 len: metadata.len(),
                 stamp: SourceStamp::from_metadata(&metadata),

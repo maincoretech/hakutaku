@@ -3,7 +3,7 @@ use crate::source::{SourceFile, classify, collect_files};
 use crate::{Result, RuntimeKeyMaterial};
 use hakutaku_core::{AccessClass, AssetInfo, Availability, OpenPolicy, Package, ResourceBudget};
 use std::collections::BTreeMap;
-use std::io::{BufReader, Read};
+use std::io::Read;
 
 const COMPARE_BUFFER_BYTES: usize = 1024 * 1024;
 
@@ -228,7 +228,7 @@ fn asset_matches_source(
     source_buffer: &mut [u8],
     release_buffer: &mut [u8],
 ) -> Result<bool> {
-    let mut source_file = BufReader::with_capacity(COMPARE_BUFFER_BYTES, source.open_verified()?);
+    let mut source_file = source.open_verified()?;
     let mut released = package.asset(&source.logical_path)?.cursor();
     let mut remaining = source.len;
     while remaining > 0 {
@@ -241,7 +241,7 @@ fn asset_matches_source(
         }
         remaining -= chunk as u64;
     }
-    source.validate_open_file(source_file.get_ref())?;
+    source.validate_open_file(&source_file)?;
     Ok(true)
 }
 

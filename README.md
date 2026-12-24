@@ -160,7 +160,7 @@ consolidation prevents small patch segments accumulating indefinitely.
 
 ## Validation
 
-Hakutaku requires Rust 1.100.0. Local development and CI pin this version.
+Hakutaku requires Rust 1.101.0. Local development and CI pin this version.
 Local acceptance uses:
 
 ```sh
@@ -197,9 +197,9 @@ in [docs/SECURITY.md](docs/SECURITY.md).
 Both library crates deny missing public API documentation. CI therefore keeps
 public rustdoc coverage at 100%. The canonical wire-format parser is held at
 100% line coverage; the combined runtime and publisher baseline is 97.5% or
-higher, and CLI argument handling has a 45% regression floor. With Rust 1.100,
-LLVM's coverage summary and its per-line records can disagree for code shared
-across test binaries. The combined Core/Pack gate counts LCOV `DA:` records,
+higher, and CLI argument handling has a 45% regression floor. LLVM's coverage
+summary and its per-line records can disagree for code shared across test
+binaries. The combined Core/Pack gate counts LCOV `DA:` records,
 which carry the execution count for each mapped source line.
 Some lines are operating-system and cryptographic-provider failure returns that
 cannot be triggered deterministically without replacing the production

@@ -10,6 +10,45 @@ were measured before integration. Use [integrated v2 results](#integrated-v2-res
 for the paired format comparison. Historical commands require the recorded source,
 inputs and binaries; a current checkout alone does not reproduce an old baseline.
 
+## Rust 1.101 and publisher preview
+
+Measured on arm64 macOS 27.3.1. Three alternating cold builds use the same
+`c62dc9c` source, lockfile and development profile. Cargo's registry cache is
+warm and every run has an empty target directory. The default workspace members
+are Core, Pack and CLI. The GUI is outside this build comparison.
+
+| Toolchain | Cold `cargo build` wall time (s) | Median (s) |
+|---|---:|---:|
+| 1.100.0 | 7.67, 6.39, 6.55 | 6.55 |
+| 1.101.0 | 7.09, 6.25, 6.38 | 6.38 |
+
+The strict preview reads source bytes directly into its shared comparison
+buffer and reuses each directory entry's path during inventory. Six alternating
+runs of the 10,000-resource VN fixture use Rust 1.101.0 and the release
+optimization settings on both revisions. The timed preview includes inventory,
+authenticated package reads and exact byte comparison.
+
+| Workload | `c62dc9c` median (ms) | After median (ms) |
+|---|---:|---:|
+| Strict unchanged preview | 308.67 | 303.87 |
+| Initial pack | 546.17 | 546.36 |
+| Strict unchanged pack | 484.99 | 485.06 |
+| Cached development pack | 160.56 | 158.55 |
+
+Strict preview improved in all six pairs. A separate four-pair experiment
+adding `#[optimize(speed)]` to the scan and comparison functions found no
+speedup. The release profile already requests speed at `opt-level = 3` and
+[rustc adds no extra LLVM attribute for `speed`](https://github.com/rust-lang/rust/blob/1.101.0/compiler/rustc_codegen_llvm/src/attributes.rs#L439-L485).
+
+```sh
+/usr/bin/time -p cargo +1.101.0 build --offline --locked --timings --target-dir "$(mktemp -d)"
+HAKUTAKU_VN_BENCH=1 HAKUTAKU_VN_BENCH_COUNTS=10000 \
+  cargo +1.101.0 bench --offline --locked -p hakutaku-pack --bench vn_runtime
+```
+
+Local `target/rust-1.101/` contains all per-run logs and Cargo timing reports.
+The baseline uses the same `vn_runtime` measurement code as the updated build.
+
 ## Publisher validation and inventory reuse
 
 Measured on 2026-10-23, Apple M5 Pro / 24 GB / macOS 27.0.1, Rust 1.99.0. Baseline is
