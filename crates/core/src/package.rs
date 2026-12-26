@@ -1,3 +1,9 @@
+mod batch;
+mod flight;
+mod shared;
+use flight::Flights;
+pub use shared::AssetSlice;
+
 use crate::cache::ClockCache;
 use crate::crypto::{self, Aes256Key, ProjectKeys};
 use crate::format::{
@@ -27,6 +33,8 @@ pub struct ResourceBudget {
     /// Maximum plaintext content-block bytes retained in memory.
     pub plaintext_cache_bytes: usize,
     /// Maximum explicitly prefetched plaintext bytes retained for future reads.
+    /// Also caps lookahead and extended seek history (up to 128 KiB each) per
+    /// reader. Zero disables both extensions and explicit prefetching.
     pub prefetch_cache_bytes: usize,
     /// Maximum idle open segment handles retained for reuse.
     pub idle_segment_handles: usize,
@@ -114,6 +122,7 @@ struct PackageInner {
     probation: Mutex<VecDeque<BlockKey>>,
     handles: Mutex<HandleCache>,
     budget: ResourceBudget,
+    flights: Flights,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -210,22 +219,24 @@ pub struct Asset {
 
 /// [`Read`] and [`Seek`] cursor over an [`Asset`].
 pub struct AssetCursor {
-    asset: Asset,
+    session: AssetReadSession,
     position: u64,
-    current_block: Option<CursorBlock>,
-    previous_streaming_block: Option<CursorBlock>,
-    reader: BlockReader,
 }
 
 /// Persistent random-access session for repeated reads from one [`Asset`].
 ///
-/// Unlike [`Asset::read_at`], a session retains its active segment handle,
-/// decode buffers, and the current/previous streaming blocks between calls.
+/// Keeps its active segment, decode buffers and a bounded history of verified
+/// blocks. A session always belongs to one immutable asset.
 pub struct AssetReadSession {
     asset: Asset,
-    current_block: Option<CursorBlock>,
-    previous_streaming_block: Option<CursorBlock>,
+    history: ReadHistory,
     reader: BlockReader,
+}
+
+#[derive(Default)]
+struct ReadHistory {
+    current: Option<CursorBlock>,
+    recent: VecDeque<CursorBlock>,
 }
 
 struct CursorBlock {
@@ -248,6 +259,7 @@ struct BlockReader {
     ciphertext: Vec<u8>,
     plaintext: Vec<u8>,
     segment: Option<ReaderSegment>,
+    batch: batch::ReadWindow,
 }
 
 struct ReaderSegment {
@@ -256,11 +268,11 @@ struct ReaderSegment {
 }
 
 impl BlockReader {
-    fn prepare_ciphertext(&mut self, len: usize) -> &mut Vec<u8> {
+    fn ciphertext_buffer(&mut self, len: usize) -> &mut Vec<u8> {
         if self.ciphertext.capacity() < len && self.plaintext.capacity() >= len {
             std::mem::swap(&mut self.ciphertext, &mut self.plaintext);
         }
-        self.ciphertext.resize(len, 0);
+        self.ciphertext.clear();
         &mut self.ciphertext
     }
 
@@ -345,7 +357,7 @@ impl Package {
         budget: ResourceBudget,
         policy: OpenPolicy,
     ) -> Result<Self> {
-        let mut header_bytes = vec![0_u8; crate::format::SNAPSHOT_HEADER_SIZE];
+        let mut header_bytes = [0_u8; crate::format::SNAPSHOT_HEADER_SIZE];
         snapshot.read_exact_at(0, &mut header_bytes)?;
         let header = SnapshotHeader::parse(&header_bytes)?;
         let catalog_len = usize::try_from(header.catalog_stored_len)
@@ -412,6 +424,7 @@ impl Package {
                 probation: Mutex::new(VecDeque::new()),
                 handles: Mutex::new(HandleCache::new(budget.idle_segment_handles)),
                 budget,
+                flights: Flights::default(),
             }),
         })
     }
@@ -488,13 +501,19 @@ impl Package {
             .is_some())
     }
 
+    /// Returns the validated asset count without building a path inventory.
+    #[must_use]
+    pub fn asset_count(&self) -> usize {
+        self.inner.catalog.file_count() as usize
+    }
+
     /// Returns public metadata for every asset in catalog order.
     ///
     /// # Errors
     ///
     /// Returns an error if validated catalog data cannot be decoded.
     pub fn list_assets(&self) -> Result<Vec<AssetInfo>> {
-        let mut assets = Vec::with_capacity(self.inner.catalog.file_count() as usize);
+        let mut assets = Vec::with_capacity(self.asset_count());
         for index in 0..self.inner.catalog.file_count() {
             let file = self.inner.catalog.file(index)?;
             assets.push(AssetInfo {
@@ -553,8 +572,9 @@ impl Package {
         self.verify_metadata()?;
         self.verify_segments()?;
         let mut reader = BlockReader::default();
+        let mut map = BlockMapReader::new(&self.inner);
         for index in 0..self.inner.catalog.total_blocks() {
-            let reference = self.inner.block_ref(index)?;
+            let reference = map.get(index)?;
             let data = self.inner.load_block_uncached(&reference, &mut reader)?;
             reader.recycle(BlockData::Owned(data));
         }
@@ -575,6 +595,7 @@ impl Package {
                 .load_page(self.inner.catalog.map_page_count() + index, PageKind::Reuse)?;
             parse_reuse_page(&page, checked_record_index(index, REUSE_PER_PAGE as u32)?)?;
         }
+        let mut map = BlockMapReader::new(&self.inner);
         for index in 0..self.inner.catalog.file_count() {
             let file = self.inner.catalog.file(index)?;
             if self.asset(self.inner.catalog.path(index)?)?.file_index() != index {
@@ -582,7 +603,7 @@ impl Package {
             }
             let mut logical = 0_u64;
             for local in 0..file.block_count {
-                let block = self.inner.block_ref(file.first_block + local)?;
+                let block = map.get(file.first_block + local)?;
                 if block.logical_offset != logical {
                     return Err(Error::InvalidFormat("non-contiguous file blocks"));
                 }
@@ -638,6 +659,7 @@ impl Package {
     /// Packer-only cold metadata. Runtime users should never call this method.
     pub fn reuse_records(&self) -> Result<Vec<ReuseRecord>> {
         let mut records = Vec::with_capacity(self.inner.catalog.total_blocks() as usize);
+        let mut map = BlockMapReader::new(&self.inner);
         let first_page = self.inner.catalog.map_page_count();
         for reuse_index in 0..self.inner.catalog.reuse_page_count() {
             let bytes = self
@@ -653,7 +675,7 @@ impl Package {
                     .ok_or(Error::InvalidFormat("reuse block index overflow"))?;
                 records.push(ReuseRecord {
                     chunk_id,
-                    block: self.inner.block_ref(global)?,
+                    block: map.get(global)?,
                 });
             }
         }
@@ -671,21 +693,54 @@ impl Package {
     }
 }
 
-impl PackageInner {
-    fn block_ref(&self, global_index: u32) -> Result<BlockRef> {
-        let page_index = validate_global_block_index(
-            global_index,
-            self.catalog.total_blocks(),
-            self.catalog.map_page_count(),
-        )?;
-        let expected_first = page_index * BLOCKS_PER_MAP_PAGE as u32;
-        let bytes = self.load_page(page_index, PageKind::BlockMap)?;
-        let count = validate_map_page(&bytes, expected_first)?;
-        let local_index = (global_index - expected_first) as usize;
-        validate_local_block_index(local_index, count)?;
-        map_page_record(&bytes, local_index)
+// Keep one validated page for the duration of a scan or read. This also
+// bounds backend requests when a page is larger than the shared cache.
+struct BlockMapReader<'a> {
+    package: &'a PackageInner,
+    page: Option<MapPage>,
+}
+
+struct MapPage {
+    index: u32,
+    count: usize,
+    bytes: Arc<Vec<u8>>,
+}
+
+impl<'a> BlockMapReader<'a> {
+    fn new(package: &'a PackageInner) -> Self {
+        Self {
+            package,
+            page: None,
+        }
     }
 
+    fn get(&mut self, global_index: u32) -> Result<BlockRef> {
+        let catalog = &self.package.catalog;
+        let index = validate_global_block_index(
+            global_index,
+            catalog.total_blocks(),
+            catalog.map_page_count(),
+        )?;
+        let first = index * BLOCKS_PER_MAP_PAGE as u32;
+        let page = match &self.page {
+            Some(page) if page.index == index => page,
+            _ => {
+                let bytes = self.package.load_page(index, PageKind::BlockMap)?;
+                let count = validate_map_page(&bytes, first)?;
+                self.page.insert(MapPage {
+                    index,
+                    count,
+                    bytes,
+                })
+            }
+        };
+        let local = (global_index - first) as usize;
+        validate_local_block_index(local, page.count)?;
+        map_page_record(&page.bytes, local)
+    }
+}
+
+impl PackageInner {
     fn load_page(&self, page_index: u32, expected_kind: PageKind) -> Result<Arc<Vec<u8>>> {
         if let Some(value) = lock(&self.page_cache).get(&page_index) {
             return Ok(value);
@@ -724,23 +779,15 @@ impl PackageInner {
         self.load_block_buffered(reference, access, &mut BlockReader::default())
     }
 
-    fn load_block_buffered(
-        &self,
-        reference: &BlockRef,
-        access: AccessClass,
-        reader: &mut BlockReader,
-    ) -> Result<BlockData> {
-        let key = BlockKey {
-            segment_ordinal: reference.segment_ordinal,
-            block_ordinal: reference.segment_block_ordinal,
-        };
+    fn cached_block(&self, reference: &BlockRef, access: AccessClass) -> Result<Option<BlockData>> {
+        let key = BlockKey::from(reference);
         if matches!(access, AccessClass::Hot | AccessClass::Normal)
             && let Some(value) = lock(&self.block_cache).get(&key)
         {
             if value.len() != reference.plain_len as usize {
                 return Err(Error::InvalidFormat("cached block length mismatch"));
             }
-            return Ok(BlockData::Shared(value));
+            return Ok(Some(BlockData::Shared(value)));
         }
         if self.prefetch_populated.load(Ordering::Acquire)
             && let Some(value) = lock(&self.prefetch_cache).get(&key)
@@ -748,10 +795,12 @@ impl PackageInner {
             if value.len() != reference.plain_len as usize {
                 return Err(Error::InvalidFormat("prefetched block length mismatch"));
             }
-            return Ok(BlockData::Shared(value));
+            return Ok(Some(BlockData::Shared(value)));
         }
+        Ok(None)
+    }
 
-        let plaintext = self.load_block_uncached(reference, reader)?;
+    fn admit_block(&self, key: BlockKey, access: AccessClass, plaintext: Vec<u8>) -> BlockData {
         let admit = match access {
             AccessClass::Hot => true,
             AccessClass::Normal => self.second_normal_access(key),
@@ -760,9 +809,9 @@ impl PackageInner {
         if admit {
             let plaintext = Arc::new(plaintext);
             lock(&self.block_cache).insert(key, Arc::clone(&plaintext));
-            Ok(BlockData::Shared(plaintext))
+            BlockData::Shared(plaintext)
         } else {
-            Ok(BlockData::Owned(plaintext))
+            BlockData::Owned(plaintext)
         }
     }
 
@@ -771,6 +820,18 @@ impl PackageInner {
         reference: &BlockRef,
         reader: &mut BlockReader,
     ) -> Result<Vec<u8>> {
+        let segment = self.checked_segment(reference)?;
+        let handle = reader.segment_handle(self, reference.segment_ordinal, &segment)?;
+        let len = reference.stored_len as usize;
+        let ciphertext = reader.ciphertext_buffer(len);
+        ciphertext.resize(len, 0);
+        handle
+            .file
+            .read_exact_at(reference.physical_offset, ciphertext)?;
+        self.decode_block(reference, &segment, &handle, reader)
+    }
+
+    fn checked_segment(&self, reference: &BlockRef) -> Result<SegmentRecord> {
         let segment = self.catalog.segment(u32::from(reference.segment_ordinal))?;
         if reference.segment_block_ordinal >= segment.block_count {
             return Err(Error::InvalidFormat("segment block ordinal"));
@@ -782,11 +843,17 @@ impl PackageInner {
         if reference.physical_offset < SEGMENT_HEADER_SIZE as u64 || stored_end > segment.file_len {
             return Err(Error::InvalidFormat("block physical range"));
         }
-        let handle = reader.segment_handle(self, reference.segment_ordinal, &segment)?;
-        let ciphertext = reader.prepare_ciphertext(reference.stored_len as usize);
-        handle
-            .file
-            .read_exact_at(reference.physical_offset, ciphertext)?;
+        Ok(segment)
+    }
+
+    fn decode_block(
+        &self,
+        reference: &BlockRef,
+        segment: &SegmentRecord,
+        handle: &SegmentHandle,
+        reader: &mut BlockReader,
+    ) -> Result<Vec<u8>> {
+        let ciphertext = &mut reader.ciphertext;
         if blake3::hash(ciphertext).as_bytes()[..16] != reference.cipher_digest {
             return Err(Error::Authentication("signed block digest"));
         }
@@ -807,34 +874,13 @@ impl PackageInner {
         decode_buffered(reference.codec, reader, reference.plain_len as usize)
     }
 
-    fn prefetch_block(
-        &self,
-        reference: &BlockRef,
-        access: AccessClass,
-        reader: &mut BlockReader,
-    ) -> Result<()> {
-        if self.budget.prefetch_cache_bytes == 0
-            || reference.plain_len as usize > self.budget.prefetch_cache_bytes
-        {
-            return Ok(());
-        }
-        let key = BlockKey {
-            segment_ordinal: reference.segment_ordinal,
-            block_ordinal: reference.segment_block_ordinal,
-        };
-        if lock(&self.block_cache).get(&key).is_some()
-            || (self.prefetch_populated.load(Ordering::Acquire)
-                && lock(&self.prefetch_cache).get(&key).is_some())
-        {
-            return Ok(());
-        }
-        let plaintext = self.load_block_buffered(reference, access, reader)?;
+    fn cache_prefetched(&self, block: CursorBlock) {
+        let key = BlockKey::from(&block.reference);
         if lock(&self.block_cache).get(&key).is_none() {
             let mut prefetch = lock(&self.prefetch_cache);
-            prefetch.insert(key, plaintext.into_shared());
+            prefetch.insert(key, block.data.into_shared());
             self.prefetch_populated.store(true, Ordering::Release);
         }
-        Ok(())
     }
 
     fn second_normal_access(&self, key: BlockKey) -> bool {
@@ -862,7 +908,7 @@ impl PackageInner {
         if file.len()? != record.file_len {
             return Err(Error::InvalidFormat("segment host file length"));
         }
-        let mut bytes = vec![0_u8; SEGMENT_HEADER_SIZE];
+        let mut bytes = [0_u8; SEGMENT_HEADER_SIZE];
         file.read_exact_at(0, &mut bytes)?;
         let header = SegmentHeader::parse(&bytes)?;
         if header.project_id != self.header.project_id
@@ -937,71 +983,9 @@ impl Asset {
     pub fn read_session(&self) -> AssetReadSession {
         AssetReadSession {
             asset: self.clone(),
-            current_block: None,
-            previous_streaming_block: None,
+            history: ReadHistory::default(),
             reader: BlockReader::default(),
         }
-    }
-
-    fn read_at_buffered(
-        &self,
-        offset: u64,
-        destination: &mut [u8],
-        current_block: &mut Option<CursorBlock>,
-        previous_streaming_block: &mut Option<CursorBlock>,
-        reader: &mut BlockReader,
-    ) -> Result<usize> {
-        if offset > self.len() {
-            return Err(Error::InvalidRange);
-        }
-        let requested = usize::try_from((self.len() - offset).min(destination.len() as u64))
-            .map_err(|_| Error::InvalidRange)?;
-        if requested == 0 {
-            return Ok(0);
-        }
-        let mut written = 0_usize;
-        let mut logical = offset;
-        while written < requested {
-            let covered = current_block
-                .as_ref()
-                .is_some_and(|block| block.covers(logical));
-            if !covered {
-                if previous_streaming_block
-                    .as_ref()
-                    .is_some_and(|block| block.covers(logical))
-                {
-                    std::mem::swap(current_block, previous_streaming_block);
-                } else {
-                    let reference = self.reference_for_offset(logical)?;
-                    if self.record.access == AccessClass::Streaming {
-                        if let Some(previous) = previous_streaming_block.take() {
-                            reader.recycle(previous.data);
-                        }
-                        *previous_streaming_block = current_block.take();
-                    } else {
-                        if let Some(current) = current_block.take() {
-                            reader.recycle(current.data);
-                        }
-                    }
-                    let data = self.package.inner.load_block_buffered(
-                        &reference,
-                        self.record.access,
-                        reader,
-                    )?;
-                    *current_block = Some(CursorBlock { reference, data });
-                }
-            }
-            let block = current_block.as_ref().expect("read block loaded above");
-            let within = usize::try_from(logical - block.reference.logical_offset)
-                .map_err(|_| Error::InvalidFormat("block logical offset"))?;
-            let bytes = block.data.as_ref();
-            validate_block_coverage(within, bytes.len())?;
-            let amount = (bytes.len() - within).min(requested - written);
-            destination[written..written + amount].copy_from_slice(&bytes[within..within + amount]);
-            written += amount;
-            logical += amount as u64;
-        }
-        Ok(written)
     }
 
     /// Authenticates and decodes every block intersecting a logical range into
@@ -1028,17 +1012,37 @@ impl Asset {
         let end = offset
             .checked_add(requested as u64)
             .ok_or(Error::InvalidRange)?;
+        let package = &self.package.inner;
+        let budget = package.budget.prefetch_cache_bytes;
+        if budget == 0 {
+            return Ok(());
+        }
         let mut logical = offset;
         let mut reader = BlockReader::default();
+        let mut map = BlockMapReader::new(package);
         while logical < end {
-            let reference = self.reference_for_offset(logical)?;
-            self.package
-                .inner
-                .prefetch_block(&reference, self.record.access, &mut reader)?;
+            let reference = self.reference_for_offset(logical, &mut map)?;
             logical = reference
                 .logical_offset
                 .checked_add(u64::from(reference.plain_len))
                 .ok_or(Error::InvalidRange)?;
+            if reference.plain_len as usize > budget {
+                continue;
+            }
+            // Variable-length neighbors may individually exceed the cache budget.
+            let limit = if self.record.layout == LayoutKind::Fixed
+                && self.record.fixed_block_len as usize <= budget
+            {
+                end
+            } else {
+                logical
+            };
+            let data = self.read_block(&reference, limit, &mut map, &mut reader)?;
+            package.cache_prefetched(CursorBlock { reference, data });
+            while let Some(block) = reader.batch.take_ready(logical) {
+                logical += u64::from(block.reference.plain_len);
+                package.cache_prefetched(block);
+            }
         }
         Ok(())
     }
@@ -1047,15 +1051,12 @@ impl Asset {
     /// Creates an independent sequential [`Read`] and [`Seek`] cursor.
     pub fn cursor(&self) -> AssetCursor {
         AssetCursor {
-            asset: self.clone(),
+            session: self.read_session(),
             position: 0,
-            current_block: None,
-            previous_streaming_block: None,
-            reader: BlockReader::default(),
         }
     }
 
-    fn reference_for_offset(&self, offset: u64) -> Result<BlockRef> {
+    fn reference_for_offset(&self, offset: u64, map: &mut BlockMapReader<'_>) -> Result<BlockRef> {
         if self.record.block_count == 0 {
             return Err(Error::InvalidFormat("non-empty file has no blocks"));
         }
@@ -1070,7 +1071,7 @@ impl Asset {
                 let mut high = self.record.block_count;
                 while low < high {
                     let mid = low + (high - low) / 2;
-                    let reference = self.package.inner.block_ref(
+                    let reference = map.get(
                         self.record
                             .first_block
                             .checked_add(mid)
@@ -1088,7 +1089,7 @@ impl Asset {
         if local_index >= self.record.block_count {
             return Err(Error::InvalidFormat("file block index"));
         }
-        let reference = self.package.inner.block_ref(
+        let reference = map.get(
             self.record
                 .first_block
                 .checked_add(local_index)
@@ -1098,6 +1099,15 @@ impl Asset {
             .logical_offset
             .checked_add(u64::from(reference.plain_len))
             .ok_or(Error::InvalidRange)?;
+        if self.record.layout == LayoutKind::Fixed {
+            let size = u64::from(self.record.fixed_block_len);
+            let start = u64::from(local_index) * size;
+            if reference.logical_offset != start
+                || u64::from(reference.plain_len) != size.min(self.len().saturating_sub(start))
+            {
+                return Err(Error::InvalidFormat("fixed block coverage"));
+            }
+        }
         if offset < reference.logical_offset || offset >= end {
             return Err(Error::InvalidFormat("block logical coverage"));
         }
@@ -1112,35 +1122,138 @@ impl AssetReadSession {
     ///
     /// Returns an error for an invalid offset, unavailable segment, or failed authentication.
     pub fn read_at(&mut self, offset: u64, destination: &mut [u8]) -> Result<usize> {
-        self.asset.read_at_buffered(
-            offset,
-            destination,
-            &mut self.current_block,
-            &mut self.previous_streaming_block,
-            &mut self.reader,
-        )
+        let remaining = self
+            .asset
+            .len()
+            .checked_sub(offset)
+            .ok_or(Error::InvalidRange)?;
+        let requested = remaining.min(destination.len() as u64) as usize;
+        if requested == 0 {
+            return Ok(0);
+        }
+        let mut map = BlockMapReader::new(&self.asset.package.inner);
+        let end = offset + requested as u64;
+        let seek = self.reader.batch.begin(offset);
+        let keep = self.history_limit(seek, requested);
+        let history = &mut self.history;
+        history.recent.truncate(keep);
+        let mut written = 0;
+        while written < requested {
+            let logical = offset + written as u64;
+            if !history
+                .current
+                .as_ref()
+                .is_some_and(|block| block.covers(logical))
+            {
+                history.current = Some(
+                    match history
+                        .rotate(logical, keep, &mut self.reader)
+                        .or_else(|| self.reader.batch.take_ready(logical))
+                    {
+                        Some(block) => block,
+                        None => {
+                            let reference = self.asset.reference_for_offset(logical, &mut map)?;
+                            let limit = history.until_cached(logical, end);
+                            let data = self.asset.read_block(
+                                &reference,
+                                limit,
+                                &mut map,
+                                &mut self.reader,
+                            )?;
+                            CursorBlock { reference, data }
+                        }
+                    },
+                );
+            }
+            let block = history.current.as_ref().expect("read block loaded above");
+            let within = usize::try_from(logical - block.reference.logical_offset)
+                .map_err(|_| Error::InvalidFormat("block logical offset"))?;
+            let bytes = block.data.as_ref();
+            validate_block_coverage(within, bytes.len())?;
+            let amount = (bytes.len() - within).min(requested - written);
+            destination[written..written + amount].copy_from_slice(&bytes[within..within + amount]);
+            written += amount;
+        }
+        self.reader.batch.finish(end);
+        Ok(written)
+    }
+
+    // Spend the previous two 64 KiB streaming blocks' working set only on
+    // small discontinuous reads. Never grow history for video or bulk reads.
+    fn history_limit(&self, seek: bool, requested: usize) -> usize {
+        let record = &self.asset.record;
+        let base = usize::from(record.access == AccessClass::Streaming);
+        let block = record.fixed_block_len as usize;
+        if !seek
+            || !matches!(
+                record.access,
+                AccessClass::Streaming | AccessClass::Transient
+            )
+            || record.layout != LayoutKind::Fixed
+            || requested > block
+        {
+            return base;
+        }
+        let bytes = self
+            .asset
+            .package
+            .inner
+            .budget
+            .prefetch_cache_bytes
+            .min(128 * 1024);
+        (bytes / block).saturating_sub(1).clamp(base, 15)
+    }
+}
+
+impl ReadHistory {
+    // Avoid reloading an already verified neighbor on a cross-block seek.
+    fn until_cached(&self, offset: u64, end: u64) -> u64 {
+        self.recent
+            .iter()
+            .map(|b| b.reference.logical_offset)
+            .filter(|&start| start > offset && start < end)
+            .min()
+            .unwrap_or(end)
+    }
+
+    fn rotate(
+        &mut self,
+        offset: u64,
+        keep: usize,
+        reader: &mut BlockReader,
+    ) -> Option<CursorBlock> {
+        let hit = self
+            .recent
+            .iter()
+            .position(|block| block.covers(offset))
+            .and_then(|i| self.recent.remove(i));
+        if let Some(block) = self.current.take() {
+            if keep == 0 {
+                reader.recycle(block.data);
+            } else {
+                if self.recent.len() == keep
+                    && let Some(oldest) = self.recent.pop_back()
+                {
+                    reader.recycle(oldest.data);
+                }
+                self.recent.push_front(block);
+            }
+        }
+        hit
     }
 }
 
 impl Read for AssetCursor {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        if self.position > self.asset.len() {
+        if self.position > self.len() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "cursor is beyond the end of the asset",
             ));
         }
-        // Share authenticated block loading, coverage checks and buffer reuse
-        // with offset reads. A failed read must not advance the cursor.
         let read = self
-            .asset
-            .read_at_buffered(
-                self.position,
-                buffer,
-                &mut self.current_block,
-                &mut self.previous_streaming_block,
-                &mut self.reader,
-            )
+            .session
+            .read_at(self.position, buffer)
             .map_err(std::io::Error::other)?;
         self.position += read as u64;
         Ok(read)
@@ -1151,13 +1264,13 @@ impl AssetCursor {
     #[must_use]
     /// Returns the underlying asset length.
     pub const fn len(&self) -> u64 {
-        self.asset.len()
+        self.session.asset.len()
     }
 
     #[must_use]
     /// Reports whether the underlying asset is empty.
     pub const fn is_empty(&self) -> bool {
-        self.asset.is_empty()
+        self.session.asset.is_empty()
     }
 
     #[must_use]
@@ -1171,12 +1284,12 @@ impl Seek for AssetCursor {
     fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
         let target = match position {
             SeekFrom::Start(value) => i128::from(value),
-            SeekFrom::End(delta) => i128::from(self.asset.len()) + i128::from(delta),
+            SeekFrom::End(delta) => i128::from(self.session.asset.len()) + i128::from(delta),
             SeekFrom::Current(delta) => i128::from(self.position) + i128::from(delta),
         };
         let target = u64::try_from(target)
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "negative seek"))?;
-        if target > self.asset.len() {
+        if target > self.session.asset.len() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "seek is beyond the end of the asset",
@@ -1347,22 +1460,7 @@ mod tests {
         encode_reuse_page,
     };
 
-    struct MemoryFile(Vec<u8>);
-
-    impl PositionedFile for MemoryFile {
-        fn len(&self) -> Result<u64> {
-            Ok(self.0.len() as u64)
-        }
-
-        fn read_exact_at(&self, offset: u64, destination: &mut [u8]) -> Result<()> {
-            let start = usize::try_from(offset).map_err(|_| Error::InvalidRange)?;
-            let end = start
-                .checked_add(destination.len())
-                .ok_or(Error::InvalidRange)?;
-            destination.copy_from_slice(self.0.get(start..end).ok_or(Error::InvalidRange)?);
-            Ok(())
-        }
-    }
+    use crate::MemoryFile;
 
     struct MemorySegments(HashMap<SegmentId, Arc<[u8]>>);
 
@@ -1370,12 +1468,12 @@ mod tests {
         fn open(&self, id: SegmentId) -> Result<Arc<dyn PositionedFile>> {
             self.0
                 .get(&id)
-                .map(|bytes| Arc::new(MemoryFile(bytes.to_vec())) as Arc<dyn PositionedFile>)
+                .map(|bytes| Arc::new(MemoryFile(Arc::clone(bytes))) as Arc<dyn PositionedFile>)
                 .ok_or(Error::SegmentUnavailable(id))
         }
     }
 
-    fn package_with_budget(budget: ResourceBudget) -> (Package, BlockRef) {
+    pub(super) fn package_with_budget(budget: ResourceBudget) -> (Package, BlockRef) {
         package_with_mapping(budget, 0, LayoutKind::Fixed, 4)
     }
 
@@ -1547,7 +1645,7 @@ mod tests {
         };
         let package = Package {
             inner: Arc::new(PackageInner {
-                snapshot: Arc::new(MemoryFile(page_region)),
+                snapshot: Arc::new(MemoryFile(page_region.into())),
                 source: Arc::new(source),
                 header,
                 catalog,
@@ -1561,6 +1659,7 @@ mod tests {
                 probation: Mutex::new(VecDeque::new()),
                 handles: Mutex::new(HandleCache::new(budget.idle_segment_handles)),
                 budget,
+                flights: Flights::default(),
             }),
         };
         (package, reference)
@@ -1568,7 +1667,7 @@ mod tests {
 
     fn handle() -> Arc<SegmentHandle> {
         Arc::new(SegmentHandle {
-            file: Arc::new(MemoryFile(Vec::new())),
+            file: Arc::new(MemoryFile(Arc::from([]))),
             key: Aes256Key::new(&[0; 32]).unwrap(),
         })
     }
@@ -1680,7 +1779,7 @@ mod tests {
         let (package, reference) = package_with_budget(ResourceBudget::default());
         assert_eq!(package.asset("a").unwrap().read().unwrap(), b"data");
         assert_eq!(package.reuse_records().unwrap().len(), 1);
-        assert!(package.inner.block_ref(1).is_err());
+        assert!(BlockMapReader::new(&package.inner).get(1).is_err());
         lock(&package.inner.page_cache).clear();
         assert!(package.inner.load_page(0, PageKind::Reuse).is_err());
 
@@ -1800,10 +1899,18 @@ mod tests {
         assert!(asset.read_at(5, &mut [0; 1]).is_err());
         let mut empty_blocks = asset.clone();
         empty_blocks.record.block_count = 0;
-        assert!(empty_blocks.reference_for_offset(0).is_err());
+        assert!(
+            empty_blocks
+                .reference_for_offset(0, &mut BlockMapReader::new(&package.inner))
+                .is_err()
+        );
         let mut too_few_blocks = asset.clone();
         too_few_blocks.record.logical_len = 8;
-        assert!(too_few_blocks.reference_for_offset(4).is_err());
+        assert!(
+            too_few_blocks
+                .reference_for_offset(4, &mut BlockMapReader::new(&package.inner))
+                .is_err()
+        );
         let mut cursor = asset.cursor();
         let mut byte = [0];
         assert_eq!(cursor.read(&mut byte).unwrap(), 1);

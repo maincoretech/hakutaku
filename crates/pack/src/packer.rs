@@ -1,5 +1,5 @@
 use crate::build_cache::{self, BuildCache, CachedChunk, CachedEntry};
-use crate::source::{CompressionPolicy, SourceClass, SourceFile, classify, collect_files};
+use crate::source::{CompressionPolicy, SourceClass, SourceFile, classify, inventory};
 use crate::{Error, Identity, Result};
 use hakutaku_core::crypto::{self, Aes256Key, ProjectKeys};
 use hakutaku_core::format::{
@@ -15,7 +15,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::mem::DropGuard;
 use std::path::{Path, PathBuf};
 
@@ -199,11 +199,11 @@ where
     validate_identity_location(options, identity)?;
     std::fs::create_dir_all(&options.output_directory)?;
     let _lock = BuildLock::acquire(&options.output_directory)?;
-    recover_interrupted_release(&options.output_directory)?;
     let data_directory = options.output_directory.join("data");
     std::fs::create_dir_all(&data_directory)?;
+    recover_interrupted_release(&options.output_directory)?;
 
-    let files = collect_files(&options.input_directory)?;
+    let files = inventory(&options.input_directory, options.development_cache)?;
     let total_bytes = files.iter().try_fold(0_u64, |total, file| {
         total
             .checked_add(file.len)
@@ -219,7 +219,7 @@ where
     let snapshot_path = options.output_directory.join("game.haku");
     // Release ordering belongs to the authenticated snapshot, independently
     // of whether a full rebuild reuses any of its encrypted blocks.
-    let old_package = if snapshot_path.is_file() {
+    let old_package = if snapshot_path.try_exists()? {
         Some(Package::open_directory(
             &snapshot_path,
             &data_directory,
@@ -276,7 +276,9 @@ where
         pending_blocks: Vec::new(),
         chunk_ids: Vec::new(),
         file_records: Vec::with_capacity(files.len()),
-        file_paths: Vec::with_capacity(files.len()),
+        cache_needs_refresh: build_cache
+            .as_ref()
+            .is_none_or(|cache| cache.len() != files.len()),
         path_pool: Vec::new(),
         fingerprint: blake3::Hasher::new(),
         compressor,
@@ -337,7 +339,7 @@ where
         let active_segments = old.segment_ids()?;
         let active_release_sequence = old.release_sequence();
         let storage = previous_storage;
-        if options.development_cache {
+        if options.development_cache && context.cache_needs_refresh {
             save_build_cache(options, identity, active_release_sequence, &files, &context)?;
         }
         drop(old_package);
@@ -370,7 +372,7 @@ where
         total_bytes,
     });
     let (report, staged_snapshot) =
-        context.write_snapshot(release_sequence, source_fingerprint, &snapshot_path)?;
+        context.write_snapshot(release_sequence, source_fingerprint, &snapshot_path, &files)?;
 
     progress(PackProgress {
         phase: "Verifying",
@@ -474,7 +476,7 @@ struct BuildContext<'a> {
     pending_blocks: Vec<PendingBlock>,
     chunk_ids: Vec<[u8; 32]>,
     file_records: Vec<FileRecord>,
-    file_paths: Vec<String>,
+    cache_needs_refresh: bool,
     path_pool: Vec<u8>,
     fingerprint: blake3::Hasher,
     compressor: zstd::bulk::Compressor<'static>,
@@ -511,7 +513,6 @@ impl BuildContext<'_> {
         let path_len = checked_path_len(&source.logical_path)?;
         self.path_pool
             .extend_from_slice(source.logical_path.as_bytes());
-        self.file_paths.push(source.logical_path.clone());
 
         self.fingerprint
             .update(&(source.logical_path.len() as u64).to_le_bytes());
@@ -526,10 +527,11 @@ impl BuildContext<'_> {
         self.fingerprint.update(&fixed_block_len.to_le_bytes());
 
         let before = self.pending_blocks.len();
+        let usable =
+            cached.filter(|entry| self.cached_entry_usable(source, entry, class, availability));
+        self.cache_needs_refresh |= usable.is_none();
         if source.len > 0 {
-            if let Some(cached) = cached
-                .filter(|cached| self.cached_entry_usable(source, cached, class, availability))
-            {
+            if let Some(cached) = usable {
                 for chunk in &cached.chunks {
                     self.record_chunk(chunk.chunk_id);
                     if !self.try_reuse_chunk(
@@ -590,7 +592,8 @@ impl BuildContext<'_> {
         class: SourceClass,
         availability: Availability,
     ) -> bool {
-        if cached.stamp != source.stamp()
+        if cached.stamp.modified.is_none()
+            || cached.stamp != source.stamp()
             || cached.layout != class.layout
             || cached.fixed_block_len != class.fixed_block_len
             || cached.availability != availability
@@ -642,29 +645,24 @@ impl BuildContext<'_> {
         access: AccessClass,
         compression: CompressionPolicy,
     ) -> Result<()> {
-        let mut reader =
-            BufReader::with_capacity(block_size.min(1024 * 1024), source.open_verified()?);
-        let mut buffer = vec![0_u8; block_size];
-        let mut logical_offset = 0_u64;
-        loop {
-            let read = read_chunk(&mut reader, &mut buffer)?;
-            if read == 0 {
-                break;
+        let mut file = source.open_checked()?;
+        // Read several small audio blocks at a time while keeping independent
+        // block boundaries in the package.
+        let window = if block_size < 64 * 1024 && source.len > block_size as u64 {
+            (128 * 1024 / block_size) * block_size
+        } else {
+            block_size
+        };
+        let mut buffer = vec![0_u8; source.len.min(window as u64) as usize];
+        let mut offset = 0;
+        while offset < source.len {
+            let read = source.read_chunk(&mut file, offset, &mut buffer)?;
+            for chunk in buffer[..read].chunks(block_size) {
+                self.add_chunk(offset, chunk, availability, access, compression)?;
+                offset += chunk.len() as u64;
             }
-            self.add_chunk(
-                logical_offset,
-                &buffer[..read],
-                availability,
-                access,
-                compression,
-            )?;
-            logical_offset = logical_offset
-                .checked_add(read as u64)
-                .ok_or_else(|| Error::InvalidInput("file offset overflow".into()))?;
         }
-        validate_source_len(logical_offset, source)?;
-        source.validate_open_file(reader.get_ref())?;
-        Ok(())
+        source.validate_open_file(&file)
     }
 
     fn add_content_defined_file(
@@ -674,15 +672,11 @@ impl BuildContext<'_> {
         access: AccessClass,
         compression: CompressionPolicy,
     ) -> Result<()> {
-        let mut file = source.open_verified()?;
-        let mut bytes = Vec::with_capacity(
-            usize::try_from(source.len)
-                .map_err(|_| Error::InvalidInput("source file is too large".into()))?,
-        );
-        Read::by_ref(&mut file)
-            .take(source.len + 1)
-            .read_to_end(&mut bytes)?;
-        validate_source_len(bytes.len() as u64, source)?;
+        let mut file = source.open_checked()?;
+        let len = usize::try_from(source.len)
+            .map_err(|_| Error::InvalidInput("source file is too large".into()))?;
+        let mut bytes = vec![0_u8; len];
+        source.read_chunk(&mut file, 0, &mut bytes)?;
         source.validate_open_file(&file)?;
         for chunk in fastcdc::v2020::FastCDC::new(&bytes, FASTCDC_MIN, FASTCDC_AVG, FASTCDC_MAX) {
             let end = chunk
@@ -865,6 +859,7 @@ impl BuildContext<'_> {
         release_sequence: u64,
         source_fingerprint: [u8; 32],
         target: &Path,
+        sources: &[SourceFile],
     ) -> Result<(PackReport, StagedSnapshot)> {
         let mut segments: Vec<SegmentRecord> =
             self.used_existing_segments.values().cloned().collect();
@@ -899,8 +894,7 @@ impl BuildContext<'_> {
         )?;
         validate_pair_count(self.pending_blocks.len(), self.chunk_ids.len())?;
 
-        let path_slots =
-            build_path_slots(&self.file_paths, &self.file_records, &self.keys.path_key())?;
+        let path_slots = build_path_slots(sources, &self.file_records, &self.keys.path_key())?;
         let rng = SystemRandom::new();
         let snapshot_salt = random_array::<16>(&rng)?;
         let nonce_prefix = random_array::<8>(&rng)?;
@@ -1214,7 +1208,7 @@ impl NewSegment {
         drop(writer);
         let id = hash_file(&self.temporary_path)?;
         let final_path = self.data_directory.join(segment_file_name(id));
-        if final_path.exists() {
+        if final_path.try_exists()? {
             if hash_file(&final_path)? != id {
                 return Err(Error::InvalidInput(format!(
                     "existing segment has wrong content: {}",
@@ -1479,14 +1473,14 @@ fn encrypt_page(
 }
 
 fn build_path_slots(
-    paths: &[String],
+    sources: &[SourceFile],
     files: &[FileRecord],
     path_key: &[u8; 32],
 ) -> Result<Vec<PathSlot>> {
-    if paths.len() != files.len() {
+    if sources.len() != files.len() {
         return Err(Error::InvalidInput("path/file count mismatch".into()));
     }
-    let desired = paths.len().saturating_mul(2).max(1);
+    let desired = sources.len().saturating_mul(2).max(1);
     let slot_count = desired
         .checked_next_power_of_two()
         .ok_or_else(|| Error::InvalidInput("path index is too large".into()))?;
@@ -1498,8 +1492,8 @@ fn build_path_slots(
         slot_count
     ];
     let mask = slot_count - 1;
-    for (file_index, path) in paths.iter().enumerate() {
-        let digest = blake3::keyed_hash(path_key, path.as_bytes());
+    for (file_index, source) in sources.iter().enumerate() {
+        let digest = blake3::keyed_hash(path_key, source.logical_path.as_bytes());
         let hash = u32::from_le_bytes(digest.as_bytes()[..4].try_into().expect("fixed prefix"));
         let mut inserted = false;
         for probe in 0..slot_count {
@@ -1548,17 +1542,6 @@ fn checked_path_len(path: &str) -> Result<u16> {
     u16::try_from(path.len()).map_err(|_| Error::InvalidInput(format!("path is too long: {path}")))
 }
 
-fn validate_source_len(actual: u64, source: &SourceFile) -> Result<()> {
-    if actual == source.len {
-        Ok(())
-    } else {
-        Err(Error::InvalidInput(format!(
-            "file changed while packing: {}",
-            source.logical_path
-        )))
-    }
-}
-
 fn validate_pair_count(blocks: usize, reuse: usize) -> Result<()> {
     if blocks == reuse {
         Ok(())
@@ -1581,29 +1564,19 @@ fn segment_physical_offset(payload_len: u64) -> Result<u64> {
         .ok_or_else(|| Error::InvalidInput("segment offset overflow".into()))
 }
 
-fn read_chunk(reader: &mut impl Read, buffer: &mut [u8]) -> Result<usize> {
-    let mut filled = 0;
-    while filled < buffer.len() {
-        match reader.read(&mut buffer[filled..]) {
-            Ok(0) => break,
-            Ok(read) => filled += read,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(Error::Io(error)),
-        }
-    }
-    Ok(filled)
-}
-
 fn hash_file(path: &Path) -> Result<SegmentId> {
-    let mut reader = BufReader::with_capacity(1024 * 1024, File::open(path)?);
+    let mut reader = File::open(path)?;
     let mut hasher = blake3::Hasher::new();
     let mut buffer = vec![0_u8; 1024 * 1024];
     loop {
-        let read = reader.read(&mut buffer)?;
-        if read == 0 {
-            break;
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => {
+                hasher.update(&buffer[..read]);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
         }
-        hasher.update(&buffer[..read]);
     }
     Ok(SegmentId(*hasher.finalize().as_bytes()))
 }
@@ -1631,22 +1604,12 @@ fn verify_staged_release(
     let mut expected = vec![0_u8; 1024 * 1024];
     let mut actual = vec![0_u8; 1024 * 1024];
     for source in files {
-        let mut source_file = source.open_verified()?;
-        let mut asset = package.asset(&source.logical_path)?.cursor();
-        loop {
-            let expected_len = read_chunk(&mut source_file, &mut expected)?;
-            let actual_len = read_chunk(&mut asset, &mut actual)?;
-            if expected_len != actual_len || expected[..expected_len] != actual[..actual_len] {
-                return Err(Error::InvalidInput(format!(
-                    "verification mismatch: {}",
-                    source.logical_path
-                )));
-            }
-            if expected_len == 0 {
-                break;
-            }
+        if !source.matches_asset(&package, &mut expected, &mut actual)? {
+            return Err(Error::InvalidInput(format!(
+                "verification mismatch: {}",
+                source.logical_path
+            )));
         }
-        source.validate_open_file(&source_file)?;
     }
     Ok(())
 }
@@ -1721,19 +1684,38 @@ fn commit_snapshot(temporary: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
+fn require_segment_directory(data: &Path) -> Result<()> {
+    if !data.symlink_metadata()?.is_dir() {
+        return Err(Error::InvalidInput(format!(
+            "expected a local segment directory: {}",
+            data.display()
+        )));
+    }
+    Ok(())
+}
+
 fn recover_interrupted_release(output: &Path) -> Result<()> {
+    let data = output.join("data");
+    require_segment_directory(&data)?;
     let target = output.join("game.haku");
     let previous = output.join("game.haku.previous");
     let mut output_changed = false;
-    if !target.exists() && previous.exists() {
+    if !target.try_exists()? && previous.try_exists()? {
         std::fs::rename(previous, target)?;
         output_changed = true;
     }
+    let cache_part_prefix = format!("{BUILD_CACHE_FILE}.cache.part-");
     for entry in std::fs::read_dir(output)? {
         let entry = entry?;
         let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if entry.file_type()?.is_file() && name.starts_with("game.haku.part-") {
+        let Some(name) = name.to_str() else { continue };
+        let is_staged = ["game.haku.part-", &cache_part_prefix]
+            .iter()
+            .any(|prefix| {
+                name.strip_prefix(prefix)
+                    .is_some_and(|pid| pid.parse::<u32>().is_ok())
+            });
+        if is_staged && entry.file_type()?.is_file() {
             std::fs::remove_file(entry.path())?;
             output_changed = true;
         }
@@ -1742,45 +1724,50 @@ fn recover_interrupted_release(output: &Path) -> Result<()> {
         sync_directory(output)?;
     }
 
-    let data = output.join("data");
-    if data.is_dir() {
-        let mut data_changed = false;
-        for entry in std::fs::read_dir(&data)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if entry.file_type()?.is_file()
-                && name.starts_with(".segment-")
-                && name.ends_with(&format!(".{SEGMENT_FILE_EXTENSION}.part"))
-            {
-                std::fs::remove_file(entry.path())?;
-                data_changed = true;
-            }
+    let part_suffix = format!(".{SEGMENT_FILE_EXTENSION}.part");
+    let mut data_changed = false;
+    for entry in std::fs::read_dir(&data)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if let Some((pid, ordinal)) = name
+            .strip_prefix(".segment-")
+            .and_then(|name| name.strip_suffix(&part_suffix))
+            .and_then(|name| name.split_once('-'))
+            && pid.parse::<u32>().is_ok()
+            && ordinal.parse::<usize>().is_ok()
+            && entry.file_type()?.is_file()
+        {
+            std::fs::remove_file(entry.path())?;
+            data_changed = true;
         }
-        if data_changed {
-            sync_directory(&data)?;
-        }
+    }
+    if data_changed {
+        sync_directory(&data)?;
     }
     Ok(())
 }
 
 fn cleanup_unreferenced_segments(data_directory: &Path, active: &[SegmentId]) -> Result<()> {
+    require_segment_directory(data_directory)?;
     let active_names: HashSet<String> = active.iter().copied().map(segment_file_name).collect();
+    let suffix = format!(".{SEGMENT_FILE_EXTENSION}");
     let mut removed = false;
     for entry in std::fs::read_dir(data_directory)? {
         let entry = entry?;
-        if !entry.file_type()?.is_file() {
-            continue;
-        }
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
             continue;
         };
-        let Some(stem) = name.strip_suffix(&format!(".{SEGMENT_FILE_EXTENSION}")) else {
+        let Some(stem) = name.strip_suffix(&suffix) else {
             continue;
         };
         if stem.len() == 64
-            && stem.as_bytes().iter().all(u8::is_ascii_hexdigit)
-            && !active_names.contains(&name)
+            && stem
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+            && !active_names.contains(name)
+            && entry.file_type()?.is_file()
         {
             std::fs::remove_file(entry.path())?;
             removed = true;
@@ -1864,12 +1851,9 @@ fn validate_identity_location(options: &PackOptions, identity: &Identity) -> Res
 
 fn resolve_candidate_path(path: &Path) -> Result<PathBuf> {
     let absolute = std::path::absolute(path)?;
-    if absolute.exists() {
-        return Ok(absolute.canonicalize()?);
-    }
     let mut ancestor = absolute.as_path();
     let mut suffix = Vec::<OsString>::new();
-    while !ancestor.exists() {
+    while !ancestor.try_exists()? {
         let name = ancestor.file_name().ok_or_else(|| {
             Error::InvalidInput(format!("path has no existing ancestor: {}", path.display()))
         })?;
@@ -1929,8 +1913,7 @@ impl Drop for BuildLock {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::source::{BULK_BLOCK, CONTENT_DEFINED_LIMIT, HOT_FILE_LIMIT};
-    use std::collections::VecDeque;
+    use crate::source::{BULK_BLOCK, CONTENT_DEFINED_LIMIT, HOT_FILE_LIMIT, collect_files};
 
     fn scratch(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
@@ -1958,7 +1941,7 @@ mod tests {
 
     #[test]
     fn path_table_keeps_an_empty_sentinel() {
-        let paths = vec!["a".to_owned(), "b".to_owned()];
+        let paths = [SourceFile::test("a", 0), SourceFile::test("b", 0)];
         let files = vec![
             FileRecord {
                 path_offset: 0,
@@ -1976,6 +1959,30 @@ mod tests {
         assert!(slots.iter().any(|slot| slot.file_index == EMPTY_PATH_SLOT));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn publisher_does_not_clean_through_a_linked_segment_directory() {
+        let root = scratch("linked-data");
+        let input = root.join("input");
+        let output = root.join("output");
+        let outside = root.join("outside");
+        for dir in [&input, &output, &outside] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let part = outside.join(".segment-7-0.taku.part");
+        let segment = outside.join(segment_file_name(SegmentId([1; 32])));
+        std::fs::write(&part, b"pending").unwrap();
+        std::fs::write(&segment, b"keep").unwrap();
+        let data = output.join("data");
+        std::os::unix::fs::symlink(&outside, &data).unwrap();
+        let identity = Identity::generate().unwrap();
+        assert!(pack_directory(&PackOptions::new(input, &output), &identity).is_err());
+        assert!(cleanup_unreferenced_segments(&data, &[]).is_err());
+        assert_eq!(std::fs::read(part).unwrap(), b"pending");
+        assert_eq!(std::fs::read(segment).unwrap(), b"keep");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn recovery_restores_snapshot_and_removes_only_temporary_files() {
         let output = scratch("recovery");
@@ -1984,6 +1991,10 @@ mod tests {
         std::fs::write(output.join("game.haku.previous"), b"previous").unwrap();
         std::fs::write(output.join("game.haku.part-7"), b"partial").unwrap();
         std::fs::write(output.join("data/.segment-7-0.taku.part"), b"partial").unwrap();
+        let cache_part = output.join(BUILD_CACHE_FILE).with_extension("cache.part-7");
+        std::fs::write(&cache_part, b"partial").unwrap();
+        std::fs::write(output.join("game.haku.part-notes"), b"keep").unwrap();
+        std::fs::write(output.join("data/.segment-notes.taku.part"), b"keep").unwrap();
         std::fs::write(output.join("data/notes.txt"), b"keep").unwrap();
 
         recover_interrupted_release(&output).unwrap();
@@ -1994,6 +2005,9 @@ mod tests {
         );
         assert!(!output.join("game.haku.part-7").exists());
         assert!(!output.join("data/.segment-7-0.taku.part").exists());
+        assert!(!cache_part.exists());
+        assert!(output.join("game.haku.part-notes").is_file());
+        assert!(output.join("data/.segment-notes.taku.part").is_file());
         assert!(output.join("data/notes.txt").is_file());
         std::fs::remove_dir_all(output).unwrap();
     }
@@ -2029,6 +2043,13 @@ mod tests {
         assert_eq!(
             classify(&source("bgm/theme.opus", 12 * 1024)).access,
             AccessClass::Streaming
+        );
+        for path in ["voice/line.opus", "bgm/theme.opus", "music/theme.wav"] {
+            assert_eq!(classify(&source(path, 12 * 1024)).fixed_block_len, 8 * 1024);
+        }
+        assert_eq!(
+            classify(&source("movie.mp4", 1)).fixed_block_len,
+            256 * 1024
         );
         assert_eq!(
             classify(&source("asset.bin", HOT_FILE_LIMIT + 1)).layout,
@@ -2091,6 +2112,38 @@ mod tests {
         assert!(validate_identity_location(&options, &identity).is_err());
         assert!(collect_files(&input).is_err());
         assert!(pack_directory(&options, &identity).is_err());
+        let other = Identity::generate().unwrap();
+        for cached in [false, true] {
+            let mut build = options.clone();
+            build.development_cache = cached;
+            assert!(pack_directory(&build, &other).is_err());
+            assert!(!output.join("game.haku").exists());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn development_cache_rereads_sources_without_a_representable_timestamp() {
+        let root = scratch("unknown-stamp");
+        let input = root.join("input");
+        std::fs::create_dir_all(&input).unwrap();
+        let path = input.join("asset.bin");
+        let identity = Identity::generate().unwrap();
+        let mut options = PackOptions::new(&input, root.join("output"));
+        options.development_cache = true;
+        let time = std::time::UNIX_EPOCH - std::time::Duration::from_secs(60);
+        for payload in [b"first", b"other"] {
+            std::fs::write(&path, payload).unwrap();
+            File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(time)
+                .unwrap();
+            assert!(collect_files(&input).unwrap()[0].stamp().modified.is_none());
+            assert!(pack_directory(&options, &identity).unwrap().changed);
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -2109,7 +2162,8 @@ mod tests {
         let input = root.join("input");
         let output = root.join("output");
         std::fs::create_dir_all(&input).unwrap();
-        std::fs::write(input.join("voice.opus"), vec![7_u8; 64 * 1024]).unwrap();
+        // The mutations below target a single-chunk cache record.
+        std::fs::write(input.join("voice.opus"), vec![7_u8; 8192]).unwrap();
         let identity = Identity::generate().unwrap();
         let mut options = PackOptions::new(&input, &output);
         options.development_cache = true;
@@ -2118,8 +2172,16 @@ mod tests {
         assert!(first.changed);
         let cache_path = output.join(BUILD_CACHE_FILE);
         assert!(cache_path.is_file());
+        let marker = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        File::options()
+            .write(true)
+            .open(&cache_path)
+            .unwrap()
+            .set_modified(marker)
+            .unwrap();
         let unchanged = pack_directory(&options, &identity).unwrap();
         assert!(!unchanged.changed);
+        assert_eq!(cache_path.metadata().unwrap().modified().unwrap(), marker);
 
         std::fs::write(&cache_path, b"corrupt local cache").unwrap();
         let recovered = pack_directory(&options, &identity).unwrap();
@@ -2130,6 +2192,7 @@ mod tests {
         // source/reuse invariant and must fall back to reading source bytes.
         mutate_cache(&cache_path, |bytes| bytes[54] ^= 1);
         assert!(!pack_directory(&options, &identity).unwrap().changed);
+        assert_eq!(std::fs::read(&cache_path).unwrap()[54], 1);
         mutate_cache(&cache_path, |bytes| bytes[108] = 1);
         assert!(!pack_directory(&options, &identity).unwrap().changed);
         mutate_cache(&cache_path, |bytes| bytes[120..152].fill(0));
@@ -2272,39 +2335,6 @@ mod tests {
         assert!(store_segment_record(&mut records, 1, segments[0].clone()).is_err());
     }
 
-    struct ScriptedReader(VecDeque<std::io::Result<Vec<u8>>>);
-
-    impl Read for ScriptedReader {
-        fn read(&mut self, destination: &mut [u8]) -> std::io::Result<usize> {
-            match self.0.pop_front().unwrap_or(Ok(Vec::new()))? {
-                bytes if bytes.is_empty() => Ok(0),
-                bytes => {
-                    let len = bytes.len().min(destination.len());
-                    destination[..len].copy_from_slice(&bytes[..len]);
-                    Ok(len)
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn chunk_reader_retries_interrupts_and_propagates_other_errors() {
-        let mut reader = ScriptedReader(VecDeque::from([
-            Err(std::io::ErrorKind::Interrupted.into()),
-            Ok(vec![1, 2]),
-            Ok(vec![3, 4]),
-        ]));
-        let mut bytes = [0; 4];
-        assert_eq!(read_chunk(&mut reader, &mut bytes).unwrap(), 4);
-        assert_eq!(bytes, [1, 2, 3, 4]);
-        let mut reader = ScriptedReader(VecDeque::from([Err(
-            std::io::ErrorKind::PermissionDenied.into(),
-        )]));
-        assert!(read_chunk(&mut reader, &mut bytes).is_err());
-        let mut reader = ScriptedReader(VecDeque::new());
-        assert_eq!(read_chunk(&mut reader, &mut bytes).unwrap(), 0);
-    }
-
     #[test]
     fn filesystem_helpers_sort_hash_commit_clean_and_lock() {
         let root = scratch("filesystem");
@@ -2339,12 +2369,15 @@ mod tests {
         let stale = SegmentId([2; 32]);
         std::fs::write(data.join(segment_file_name(active)), b"active").unwrap();
         std::fs::write(data.join(segment_file_name(stale)), b"stale").unwrap();
+        let noncanonical = data.join(format!("{}.taku", "A".repeat(64)));
+        std::fs::write(&noncanonical, b"keep").unwrap();
         std::fs::write(data.join("notes.txt"), b"keep").unwrap();
         std::fs::create_dir(data.join("directory.taku")).unwrap();
         std::fs::write(data.join("not-a-digest.taku"), b"keep").unwrap();
         cleanup_unreferenced_segments(&data, &[active]).unwrap();
         assert!(data.join(segment_file_name(active)).exists());
         assert!(!data.join(segment_file_name(stale)).exists());
+        assert!(noncanonical.exists());
         assert!(data.join("notes.txt").exists());
 
         let lock = BuildLock::acquire(&output).unwrap();
@@ -2704,16 +2737,13 @@ mod tests {
 
     #[test]
     fn path_index_rejects_mismatched_inputs() {
-        assert!(build_path_slots(&["a".into()], &[], &[0; 32]).is_err());
+        assert!(build_path_slots(&[SourceFile::test("a", 0)], &[], &[0; 32]).is_err());
     }
 
     #[test]
     fn packer_invariant_validators_cover_success_and_failure_paths() {
         assert_eq!(checked_path_len("asset").unwrap(), 5);
         assert!(checked_path_len(&"a".repeat(u16::MAX as usize + 1)).is_err());
-        let source = SourceFile::test("asset", 4);
-        validate_source_len(4, &source).unwrap();
-        assert!(validate_source_len(3, &source).is_err());
         validate_pair_count(1, 1).unwrap();
         assert!(validate_pair_count(1, 0).is_err());
         validate_catalog_ciphertext_len(16, 16).unwrap();

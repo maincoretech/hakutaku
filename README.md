@@ -102,11 +102,20 @@ the game supplies storage through the dependency-free `SegmentSource` and
 `Error::SegmentUnavailable(id)`; networking and retry policy stay outside the
 format reader.
 
-Sequential cursors reuse their ciphertext and decompression buffers and keep
-the current and previous Streaming blocks for short decoder seeks. Engines can
-schedule `Asset::prefetch_range` on their existing task pool; its dedicated
-cache is bounded by `ResourceBudget::prefetch_cache_bytes` and creates no
-Hakutaku-owned threads.
+Readers combine adjacent blocks within a segment and share in-flight loads
+of the same block. Sequential streaming sessions can read ahead up to 64 KiB,
+rising to 128 KiB after 256 KiB of continuous reading. A seek drops queued
+data. Repeated equal-length bursts help predict how far to read next.
+Small audio seeks can reuse up to sixteen verified blocks per session, with
+up to 128 KiB of plaintext in the extended history. Sequential reads release
+that extra history. Set `ResourceBudget::prefetch_cache_bytes` to zero to
+disable the extension, lookahead and explicit prefetching.
+
+`Asset::read_shared_at` returns an owned view into one authenticated block.
+Advance by the returned length to continue. Clones pin the entire block, even
+after `Package::trim`. For asynchronous reads, implement `ReadExecutor` on the
+host's blocking pool and call `read_at_async` or `prefetch_range_async`.
+Queue limits, cancellation and worker lifetimes stay with the host.
 
 `Asset::read_at` remains the convenient one-shot random-access API. Code that
 performs repeated reads should retain an `AssetCursor` for sequential/seekable
@@ -121,10 +130,20 @@ then rejects a correctly signed older snapshot without owning platform state.
 The first trusted install must deliberately pass `OpenPolicy::TrustFirstRelease`;
 there is no implicit rollback-permitting open path.
 
-This boundary works with desktop files, Android/iOS asset storage, memory maps,
-or a platform download manager without adding an HTTP client or async runtime
-to `hakutaku-core`. Snapshot and segment reads are positional and safe to share
-between concurrent cursors.
+Use `Package::open_directory` for a loose snapshot and segment directory.
+For host-managed storage, pass an `Arc<dyn PositionedFile>` to `Package::open`
+and resolve segment IDs through `SegmentSource::open`. Both accept the same
+backends.
+
+- `LocalFile::from_file(file)` takes ownership of an open, synchronous, seekable
+  handle. Give it exclusive use of the OS cursor, including any duplicate handles.
+- `MemoryFile(bytes)` shares an immutable `Arc<[u8]>` with the host.
+- `FileRegion::new(backend, start, len)` exposes an exact byte range of an
+  immutable container. Supply the stored offset and length of an uncompressed
+  entry. Offset zero in the view addresses its first byte.
+
+Concurrent Hakutaku cursors can share these backends. `Package::asset_count()`
+reads the catalog count directly when the caller only needs a summary.
 
 Publisher writes use synchronized temporary files, verified staging, atomic
 snapshot replacement, Unix directory synchronization, and post-commit garbage
@@ -136,7 +155,10 @@ For local 20–40 GiB VN iteration, incremental builds may opt into
 `--dev-cache`. The release-local cache records source size, modification time,
 available file identity, and authenticated chunk metadata so unchanged voices
 do not need to be reread merely to rediscover their chunks. It is bound to the
-project and active release sequence; corrupt or stale caches are ignored.
+project and active release sequence. A missing modification time forces a
+source read. An unchanged build with every cached entry validated skips the
+cache rewrite. Filesystems with coarse timestamps can still miss same-size
+edits in development mode.
 `--full` cannot be combined with it, and normal/final builds retain complete
 source rereads and byte-for-byte staged verification. After a successful GUI
 incremental build, the post-build plan validates the complete path/size/access
@@ -154,9 +176,10 @@ runtime with its matching package. There is no legacy format fallback.
 See [docs/FORMAT.md](docs/FORMAT.md) for the implemented byte layout and
 [performance evidence](docs/PERFORMANCE.md#v2-design-prototypes) for the
 measured design choices. The compact catalog uses 8-byte path slots and 32-byte
-positional chunk IDs; headers are 256/128 bytes. Audio uses 64 KiB blocks,
-video retains 256 KiB, and image CDC remains unchanged. Bounded publisher
-consolidation prevents small patch segments accumulating indefinitely.
+positional chunk IDs. Headers are 256/128 bytes. Audio uses 8 KiB blocks
+and video uses 256 KiB. Existing v2 packages remain readable. Repack to
+apply the new audio layout. Bounded publisher consolidation prevents
+small patch segments accumulating indefinitely.
 
 ## Validation
 

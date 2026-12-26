@@ -390,17 +390,25 @@ fn concurrent_streams(root: &Path, identity: &Identity) -> Result<(), Box<dyn st
     let release = root.join("concurrent-release");
     std::fs::create_dir_all(&input)?;
     write_fixture(&input.join("voice.opus"), BYTES, 0xabc123)?;
-    pack_directory(&PackOptions::new(&input, &release), identity)?;
+    let report = pack_directory(&PackOptions::new(&input, &release), identity)?;
+    println!(
+        "stream_layout blocks={} snapshot_bytes={} segment_bytes={}",
+        report.block_count,
+        release.join("game.haku").metadata()?.len(),
+        report.new_segment_bytes
+    );
     let expected = std::fs::read(input.join("voice.opus"))?;
     let counters = Counters::default();
     let package = open_counted(&release, identity, counters.clone())?;
     let started = Instant::now();
+    let mut latencies = Vec::with_capacity(WORKERS * READS);
     std::thread::scope(|scope| -> CoreResult<()> {
         let mut workers = Vec::new();
         for worker in 0..WORKERS {
             let package = &package;
             let expected = &expected;
-            workers.push(scope.spawn(move || -> CoreResult<()> {
+            workers.push(scope.spawn(move || -> CoreResult<Vec<Duration>> {
+                let mut samples = Vec::with_capacity(READS);
                 let asset = package.asset("voice.opus")?;
                 let mut session = asset.read_session();
                 let mut random = worker as u64 + 31;
@@ -408,18 +416,20 @@ fn concurrent_streams(root: &Path, identity: &Identity) -> Result<(), Box<dyn st
                 for index in 0..READS {
                     random = xorshift(random);
                     let offset = random as usize % (BYTES - bytes.len());
+                    let start = Instant::now();
                     let count = session.read_at(offset as u64, &mut bytes)?;
+                    samples.push(start.elapsed());
                     assert_eq!(count, bytes.len());
                     assert_eq!(&bytes, &expected[offset..offset + count]);
                     if index % 127 == 0 {
                         package.trim();
                     }
                 }
-                Ok(())
+                Ok(samples)
             }));
         }
         for worker in workers {
-            worker.join().expect("stress reader panicked")?;
+            latencies.extend(worker.join().expect("stress reader panicked")?);
         }
         Ok(())
     })?;
@@ -431,5 +441,62 @@ fn concurrent_streams(root: &Path, identity: &Identity) -> Result<(), Box<dyn st
         counters.total(),
         counters.calls.load(Ordering::Relaxed)
     );
+    latencies.sort_unstable();
+    let percentile = |p: usize| latencies[(latencies.len() * p).div_ceil(100) - 1].as_nanos();
+    println!(
+        "random_read p50_ns={} p95_ns={} p99_ns={} snapshot_bytes={} segment_bytes={} amplification={:.4}",
+        percentile(50),
+        percentile(95),
+        percentile(99),
+        counters.snapshot.load(Ordering::Relaxed),
+        counters.segments.load(Ordering::Relaxed),
+        counters.total() as f64 / (WORKERS * READS * 8192) as f64
+    );
+
+    let asset = package.asset("voice.opus")?;
+    for request in [8192, 128 * 1024] {
+        package.trim();
+        counters.reset();
+        let mut session = asset.read_session();
+        let mut buffer = vec![0; request];
+        let started = Instant::now();
+        for (index, chunk) in expected.chunks(request).enumerate() {
+            let read = session.read_at((index * request) as u64, &mut buffer)?;
+            assert_eq!(&buffer[..read], chunk);
+        }
+        println!(
+            "stream_read request={request} ms={:.3} calls={} backend_bytes={}",
+            milliseconds(started.elapsed()),
+            counters.calls.load(Ordering::Relaxed),
+            counters.total()
+        );
+    }
+    // Short playback bursts interleaved with seeks. Verify all returned data
+    // and charge unused lookahead to the request that triggered it.
+    for burst in [4, 16, 64] {
+        const CHUNK: usize = 4096;
+        package.trim();
+        counters.reset();
+        let mut session = asset.read_session();
+        let mut buffer = [0; CHUNK];
+        let mut random = 31;
+        let started = Instant::now();
+        for _ in 0..READS / burst {
+            random = xorshift(random);
+            let start = random as usize % (BYTES - CHUNK * burst);
+            for i in 0..burst {
+                let offset = start + i * CHUNK;
+                let read = session.read_at(offset as u64, &mut buffer)?;
+                assert_eq!(read, CHUNK);
+                assert_eq!(&buffer, &expected[offset..offset + read]);
+            }
+        }
+        println!(
+            "seek_burst reads={burst} ms={:.3} calls={} amplification={:.4}",
+            milliseconds(started.elapsed()),
+            counters.calls.load(Ordering::Relaxed),
+            counters.total() as f64 / (READS * CHUNK) as f64
+        );
+    }
     Ok(())
 }

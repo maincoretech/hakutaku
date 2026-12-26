@@ -193,7 +193,11 @@ The reference packer classifies known audio/video before applying the 32 KiB
 Hot rule. Short voice/SFX audio up to 1 MiB is Transient; BGM/music path
 components, longer audio, and video are Streaming. Small scripts/UI/config are
 Hot and remaining files are Normal. These are cache hints, not security or
-compatibility semantics; readers must accept every declared access class.
+compatibility semantics. Readers must accept every declared access class
+and use the recorded block layout. The current packer uses 8 KiB blocks for
+audio and 256 KiB for video. Both 16 KiB and 64 KiB v2 audio layouts remain
+readable.
+
 The reference packer also writes each availability/access combination through
 an independent bounded segment stream. This placement policy improves
 incremental reclamation but is not a wire-format invariant.

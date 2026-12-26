@@ -174,6 +174,21 @@ fn run_scale(
     print_measurement("bgm_sequential_short_seek", bgm);
     print_measurement("video_sequential_short_seek", video);
     print_measurement("interleaved_cursors", concurrent);
+    for (name, budget) in [
+        ("default", ResourceBudget::default()),
+        ("disabled", ResourceBudget::cache_disabled()),
+    ] {
+        let scan = open_counted_with_budget(&release, identity, counters.clone(), budget)?;
+        counters.reset();
+        let started = Instant::now();
+        scan.verify_metadata()?;
+        println!(
+            "metadata_scan budget={name} ms={:.3} snapshot_bytes={} calls={}",
+            milliseconds(started.elapsed()),
+            counters.snapshot.load(Ordering::Relaxed),
+            counters.calls.load(Ordering::Relaxed),
+        );
+    }
     if std::env::var("HAKUTAKU_DESIGN_BENCH").as_deref() == Ok("metadata") {
         design::metadata_metrics(&release, identity, &package, asset_count)?;
     }
@@ -184,6 +199,15 @@ fn open_counted(
     release: &Path,
     identity: &Identity,
     counters: Counters,
+) -> Result<Package, Box<dyn std::error::Error>> {
+    open_counted_with_budget(release, identity, counters, ResourceBudget::default())
+}
+
+fn open_counted_with_budget(
+    release: &Path,
+    identity: &Identity,
+    counters: Counters,
+    budget: ResourceBudget,
 ) -> Result<Package, Box<dyn std::error::Error>> {
     Ok(Package::open(
         Arc::new(CountingFile {
@@ -198,7 +222,7 @@ fn open_counted(
         }),
         identity.root_key(),
         identity.public_key(),
-        ResourceBudget::default(),
+        budget,
         OpenPolicy::TrustFirstRelease,
     )?)
 }

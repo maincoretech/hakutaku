@@ -1,9 +1,8 @@
 use crate::packer::{PackOptions, validate_options};
-use crate::source::{SourceFile, classify, collect_files};
+use crate::source::{classify, collect_files};
 use crate::{Result, RuntimeKeyMaterial};
 use hakutaku_core::{AccessClass, AssetInfo, Availability, OpenPolicy, Package, ResourceBudget};
 use std::collections::BTreeMap;
-use std::io::Read;
 
 const COMPARE_BUFFER_BYTES: usize = 1024 * 1024;
 
@@ -68,7 +67,7 @@ pub fn plan_directory(options: &PackOptions, keys: &RuntimeKeyMaterial) -> Resul
             .ok_or_else(|| crate::Error::InvalidInput("input size overflow".into()))
     })?;
     let snapshot = options.output_directory.join("game.haku");
-    let package = if snapshot.is_file() {
+    let package = if snapshot.try_exists()? {
         let package = Package::open_directory(
             snapshot,
             options.output_directory.join("data"),
@@ -95,18 +94,17 @@ pub fn plan_directory(options: &PackOptions, keys: &RuntimeKeyMaterial) -> Resul
         .collect::<BTreeMap<_, _>>();
     let mut source_buffer = vec![0_u8; COMPARE_BUFFER_BYTES];
     let mut release_buffer = vec![0_u8; COMPARE_BUFFER_BYTES];
-    let mut assets = Vec::with_capacity(sources.len().saturating_add(released.len()));
+    let mut assets = Vec::with_capacity(sources.len().max(released.len()));
     let mut changed_source_bytes = 0_u64;
 
-    for source in &sources {
+    for source in sources {
         let previous = released.remove(&source.logical_path);
-        let current_access = classify(source).access;
+        let current_access = classify(&source).access;
         let change = match (&package, &previous) {
             (Some(package), Some(previous))
                 if previous.len == source.len
-                    && asset_matches_source(
+                    && source.matches_asset(
                         package,
-                        source,
                         &mut source_buffer,
                         &mut release_buffer,
                     )? =>
@@ -122,11 +120,11 @@ pub fn plan_directory(options: &PackOptions, keys: &RuntimeKeyMaterial) -> Resul
                 .ok_or_else(|| crate::Error::InvalidInput("changed size overflow".into()))?;
         }
         assets.push(PlannedAsset {
-            path: source.logical_path.clone(),
+            availability: options.availability(&source.logical_path),
+            path: source.logical_path,
             source_len: Some(source.len),
             released_len: previous.as_ref().map(|asset| asset.len),
             access: current_access,
-            availability: options.availability(&source.logical_path),
             change,
         });
     }
@@ -185,14 +183,14 @@ pub fn plan_directory_after_pack(
         .map(|asset| (asset.path.clone(), asset))
         .collect::<BTreeMap<_, _>>();
     let mut assets = Vec::with_capacity(sources.len());
-    for source in &sources {
+    for source in sources {
         let released = released.remove(&source.logical_path).ok_or_else(|| {
             crate::Error::InvalidInput(format!(
                 "built release is missing source asset: {}",
                 source.logical_path
             ))
         })?;
-        let access = classify(source).access;
+        let access = classify(&source).access;
         if released.len != source.len || released.access != access {
             return Err(crate::Error::InvalidInput(format!(
                 "source changed after pack: {}",
@@ -200,11 +198,11 @@ pub fn plan_directory_after_pack(
             )));
         }
         assets.push(PlannedAsset {
-            path: source.logical_path.clone(),
+            availability: options.availability(&source.logical_path),
+            path: source.logical_path,
             source_len: Some(source.len),
             released_len: Some(released.len),
             access,
-            availability: options.availability(&source.logical_path),
             change: AssetChange::Unchanged,
         });
     }
@@ -220,29 +218,6 @@ pub fn plan_directory_after_pack(
         source_bytes,
         changed_source_bytes: 0,
     })
-}
-
-fn asset_matches_source(
-    package: &Package,
-    source: &SourceFile,
-    source_buffer: &mut [u8],
-    release_buffer: &mut [u8],
-) -> Result<bool> {
-    let mut source_file = source.open_verified()?;
-    let mut released = package.asset(&source.logical_path)?.cursor();
-    let mut remaining = source.len;
-    while remaining > 0 {
-        let chunk = usize::try_from(remaining.min(source_buffer.len() as u64))
-            .map_err(|_| crate::Error::InvalidInput("comparison length overflow".into()))?;
-        source_file.read_exact(&mut source_buffer[..chunk])?;
-        released.read_exact(&mut release_buffer[..chunk])?;
-        if source_buffer[..chunk] != release_buffer[..chunk] {
-            return Ok(false);
-        }
-        remaining -= chunk as u64;
-    }
-    source.validate_open_file(&source_file)?;
-    Ok(true)
 }
 
 fn removed_asset(options: &PackOptions, asset: AssetInfo) -> PlannedAsset {

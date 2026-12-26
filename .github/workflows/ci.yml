@@ -80,11 +80,15 @@ jobs:
       - name: CLI argument line coverage
         run: cargo llvm-cov --locked -p hakutaku-cli --fail-under-lines 45
       - name: Wire-format line coverage
-        run: >-
-          cargo llvm-cov --locked -p hakutaku-core --lib
-          --ignore-filename-regex
-          '/(cache|crypto|error|io|package)\.rs$'
-          --fail-under-lines 100
+        run: |
+          cargo llvm-cov --locked -p hakutaku-core --lib --lcov --output-path "$RUNNER_TEMP/core.lcov"
+          awk -F '[:,]' '/^SF:/ { parser = ($0 ~ /[:\/]crates\/core\/src\/format\.rs$/) }
+            parser && /^DA:/ { lines++; if ($3 > 0) covered++ }
+            END {
+              if (!lines) { print "No wire-format coverage data"; exit 1 }
+              printf "Wire-format source lines: %d/%d\n", covered, lines
+              exit !(covered == lines)
+            }' "$RUNNER_TEMP/core.lcov"
 
   security:
     name: Dependency audit

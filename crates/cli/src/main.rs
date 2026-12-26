@@ -225,7 +225,7 @@ fn verify_command(parser: &mut lexopt::Parser) -> Result<(), Box<dyn std::error:
     println!(
         "valid release {} ({} assets)",
         package.release_sequence(),
-        package.list_assets()?.len()
+        package.asset_count()
     );
     Ok(())
 }

@@ -67,9 +67,16 @@ do not change identity/key serialization; package v2 is versioned separately.
 
 The optional development cache is capped at 256 MiB on the opened handle and
 on the actual read. Entry/chunk counts must fit the remaining encoded payload
-before containers reserve memory. Content-defined source reads also stop after
-the collected file length plus one byte, detecting growth without reading an
-unbounded changing file. Strict builds still reread and verify sources.
+before containers reserve memory. Both chunking modes read at most the
+inventoried length. The publisher checks the first source bytes for key magic
+before processing them, treats short reads as errors and checks the open file
+metadata again at completion. Strict builds reread and compare source bytes.
+
+The publisher requires a real `data/` directory for recovery and segment
+cleanup. It checks the directory itself for links before each scan and only
+collects canonical lowercase segment names. Keep the output tree under the
+publisher's control while building. Path checks cannot prevent another writer
+from replacing directories concurrently.
 
 Snapshot, cache and GUI replacement use same-directory temporary files followed
 by standard `std::fs::rename`, whose supported platforms replace an existing

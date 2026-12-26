@@ -10,6 +10,140 @@ were measured before integration. Use [integrated v2 results](#integrated-v2-res
 for the paired format comparison. Historical commands require the recorded source,
 inputs and binaries; a current checkout alone does not reproduce an old baseline.
 
+## Audio reads and strict packing
+
+The v2 publisher uses 8 KiB audio blocks. Repack existing releases to apply the
+change. Readers always follow the signed file layout. Fixed-size audio input
+is read in windows of up to 128 KiB during packing. Strict packing checks key
+magic on the first source read and rechecks the open file metadata at the end.
+Preview and development-cache builds still inspect headers during inventory
+because either path can skip payload reads.
+
+The comparison uses five rounds in alternating order on arm64 macOS 27.3.1
+with Rust 1.101.0, identical benchmark counters and warm filesystem caches.
+The 16 KiB baseline is the previous reader. The 8 KiB control keeps that
+reader's lookahead policy and extends the history to sixteen blocks at the
+same 128 KiB limit. The current reader also predicts repeated burst lengths.
+Amplification divides bytes requested from the snapshot and segment backends
+by bytes returned to callers. The counters cannot measure physical disk reads.
+
+```sh
+HAKUTAKU_DESIGN_BENCH=stress cargo bench --locked -p hakutaku-pack --bench vn_runtime
+HAKUTAKU_VN_BENCH=1 HAKUTAKU_VN_BENCH_COUNTS=10000 \
+  cargo bench --locked -p hakutaku-pack --bench vn_runtime
+HAKUTAKU_DESIGN_BENCH=real HAKUTAKU_REAL_ASSETS="$ASSET_ROOT" \
+  cargo bench --locked -p hakutaku-pack --bench vn_runtime
+```
+
+The stress fixture makes 65,536 random 8 KiB requests against a 64 MiB
+synthetic audio file. Eight workers each trim the shared caches every 127
+iterations and compare every response with the source. Timings below are
+medians of the five runs, including the per-run p99 values.
+
+| Metric | Previous 16 KiB | 8 KiB control | Current 8 KiB |
+|---|---:|---:|---:|
+| Random amplification | 3.107× | 2.170× | 2.180× |
+| Random reads | 194.399 ms / 73,037 calls | 175.908 ms / 76,945 calls | 184.703 ms / 77,654 calls |
+| Random read p99 | 56.917 µs | 55.333 µs | 61.208 µs |
+| Sequential 8 KiB | 44.803 ms / 835 calls | 46.515 ms / 940 calls | 45.441 ms / 513 calls |
+| Sequential 128 KiB | 45.612 ms / 526 calls | 45.312 ms / 538 calls | 45.967 ms / 369 calls |
+| Snapshot | 229,328 bytes | 458,565 bytes | 458,552 bytes |
+
+The stress bench also reads 32 MiB as 4 KiB requests in short runs from
+random offsets. Each row uses a fresh session and trims shared caches once
+before starting. The values include speculative reads even when the next
+seek discards them. Each cell reports amplification, elapsed time and calls.
+
+| Metric | Previous 16 KiB | 8 KiB control | Current 8 KiB |
+|---|---:|---:|---:|
+| 16 KiB per seek | 2.760× / 64.593 ms / 3,610 calls | 2.264× / 52.142 ms / 5,162 calls | 1.509× / 36.025 ms / 3,116 calls |
+| 64 KiB per seek | 1.948× / 42.251 ms / 1,428 calls | 1.699× / 38.487 ms / 1,828 calls | 1.134× / 26.071 ms / 808 calls |
+| 256 KiB per seek | 1.116× / 24.471 ms / 629 calls | 1.275× / 29.174 ms / 861 calls | 1.043× / 23.910 ms / 543 calls |
+
+Equal-length runs favor prediction. When the next run is shorter than the
+previous two, the reader can fetch data it never uses. A seek drops the
+unused blocks. A changed length cancels the repeated-length prediction.
+
+The real-content fixture contains 83 files (80,907,088 bytes). Each process
+runs five passes, trimming package caches before each workload. The medians
+below cover 25 passes per build. The audio workload issues 128 deterministic
+4 KiB seeks per eligible Opus file and verifies the returned bytes. It measures
+range reads without running a decoder.
+
+| Metric | Previous 16 KiB | 8 KiB control | Current 8 KiB |
+|---|---:|---:|---:|
+| Audio seek amplification | 3.258× | 1.972× | 1.972× |
+| Audio seeks | 38.731 ms / 3,064 calls | 25.811 ms / 3,181 calls | 25.815 ms / 3,181 calls |
+| Sequential 64 KiB | 52.739 ms / 760 calls | 54.588 ms / 804 calls | 54.586 ms / 654 calls |
+| Snapshot | 259,351 bytes | 505,517 bytes | 505,498 bytes |
+
+The smaller blocks reduce the cost of random seeks. A full sequential scan
+still processes more blocks and can take longer despite fewer requests.
+Test per-call latency on the intended backend. In the 83-file fixture the
+snapshot occupies about 0.62% of the source size. The v2 format limit of
+10,000,000 blocks across all assets allows at most 76.3 GiB of 8 KiB audio
+before accounting for partially filled final blocks.
+
+Local raw logs are in `target/io-p1/{before16,before8,tuned}-{stress,real}-end*.log`.
+
+### Strict packing
+
+The earlier five-pair 10,000-asset run compared the 64 KiB baseline with
+the 8 KiB trial that introduced the strict inventory optimization. Initial
+packing took 475.621 vs 370.601 ms and unchanged strict packing took 424.672
+vs 316.914 ms. Warm development-cache packing took 141.092 vs 142.907 ms.
+This fixture includes many 64-byte voice entries and mainly measures
+small-file overhead. See `target/io-p1/{base,final}-vn-p*.log`.
+
+## Filesystem backends and metadata scans
+
+Each verification pass, reuse scan, range read or prefetch keeps the current
+validated block-map page until it advances to another page or returns. A page
+holds up to 341 records. The shared cache can be empty throughout a scan.
+The per-call reference expires at return, including on errors.
+
+On arm64 macOS 27.3.1, Rust 1.101.0, six alternating process pairs compared
+`32f28e7` with the same benchmark instrumentation against the updated build.
+The synthetic fixture has 10,000 assets, 10,100 blocks and 50 metadata pages.
+Medians include warm filesystem caches and ordinary desktop activity.
+
+| Workload | Before (ms) | After (ms) | Faster pairs |
+|---|---:|---:|---:|
+| Metadata verification, cache disabled | 107.185 | 1.768 | 6/6 |
+| Metadata verification, default cache | 1.951 | 1.799 | 5/6 |
+| Initial strict pack | 571.06 | 527.26 | 5/6 |
+| Unchanged strict pack | 494.15 | 450.11 | 6/6 |
+| Cached development pack | 160.43 | 147.73 | 4/6 |
+| Cached build with GUI inventory | 166.40 | 160.35 | 5/6 |
+| Strict unchanged preview | 309.42 | 290.83 | 4/6 |
+| 1,000 sequential voice reads | 0.912 | 0.941 | 4/6 |
+| Video sequential and short seeks | 5.382 | 5.340 | 4/6 |
+
+With caching disabled, snapshot requests during `verify_metadata` fell from
+10,120 to 50 in every pair. Median bytes requested fell from 70,000,958 to
+529,838. The default budget took 50 requests on both builds. These counts
+exclude opening the snapshot and reading segment payloads. Audio and video
+results varied between pairs. Physical disk traffic and device playback
+latency were outside this measurement. A separate 100,000-asset run on
+the updated build issued 490 reads for 490 pages with both budgets.
+
+The publisher reads fixed blocks up to their inventoried size, checks key
+magic on the first chunk, and shares the comparison loop with preview. When
+the release and all cached source records match, it skips encoding and
+replacing the development cache. The regression test checks the cache file's
+modification time across that operation.
+
+Run the same bench on both checkouts with separate target directories.
+Copy the updated `vn_runtime.rs` into the baseline checkout for the scan
+counters. Local `target/fs-review/final-{before,after}-*.log` contains the
+six pairs. An earlier high-load experiment preceded the cache-write change
+and is excluded from the table.
+
+```sh
+HAKUTAKU_VN_BENCH=1 HAKUTAKU_VN_BENCH_COUNTS=10000 \
+  cargo bench --locked -p hakutaku-pack --bench vn_runtime
+```
+
 ## Rust 1.101 and publisher preview
 
 Measured on arm64 macOS 27.3.1. Three alternating cold builds use the same
@@ -171,8 +305,8 @@ Targets are upper bounds; tail segments are never padded.
 | Hot | one block up to 32 KiB | 64 MiB |
 | Normal, up to 64 MiB | FastCDC, 32–512 KiB, 128 KiB average | 256 MiB |
 | Normal, larger | fixed 1 MiB | 256 MiB |
-| Streaming | audio fixed 64 KiB; video fixed 256 KiB | configured limit, default 512 MiB |
-| Transient | short voice/SFX, fixed 64 KiB | 128 MiB |
+| Streaming | audio fixed 8 KiB, video fixed 256 KiB | configured limit, default 512 MiB |
+| Transient | short voice/SFX, fixed 8 KiB | 128 MiB |
 
 Known pre-compressed media is encrypted as `Codec::Raw` without first invoking
 zstd. This covers WebP/PNG/JPEG/AVIF, Opus/MP3/Ogg/FLAC, and supported video
@@ -196,9 +330,32 @@ never performs garbage collection.
   lives behind `PositionedFile`; Core still has no platform-specific I/O path.
 - Cached plaintext retains its decoded `Vec` allocation directly; cache
   admission does not copy it into a second byte allocation.
-- A Streaming cursor keeps its current and immediately previous block. Decoder
-  patterns such as `A -> B -> A` therefore perform two authenticated segment
-  reads rather than three.
+- Cursors delegate to offset sessions. The base window keeps the current
+  block plus one previous block for Streaming assets. On discontinuous reads
+  of at most one fixed block, Streaming and Transient sessions can retain
+  recently used blocks, including the current one. This extended window caps
+  plaintext at the smaller of 128 KiB and `prefetch_cache_bytes`, with at most
+  sixteen blocks. It never reduces the base window. Contiguous reads and large
+  requests drop the extra history. No additional I/O populates it.
+- A range read or fixed-layout prefetch can group up to 32 blocks in one
+  segment, capped at 256 KiB each of ciphertext and plaintext per batch.
+  Logical and stored ranges must both be contiguous. Each block still passes
+  its own checks before use. A rejected combined read switches that session to
+  individual reads. A failed speculative block does not fail the demand read.
+- Concurrent misses share one load per physical block within a package.
+  Only the first block can wait. A busy neighbor ends a batch. Abandoned
+  loads wake waiters to retry, and no cache lock spans backend I/O.
+- After two consecutive forward transitions, a Streaming session can fetch
+  1, 2, 4, 8, then 16 extra blocks. Each reader starts with a 64 KiB limit
+  and can reach 128 KiB after reading 256 KiB continuously. Only whole blocks
+  past the requested range count against this limit. The prefetch budget caps
+  both stages. Video blocks are too large for lookahead.
+- A seek drops speculative data. The previous uninterrupted run of two or
+  more reads caps the next prediction until the reader goes further. After
+  two equal runs of at least two blocks each, the next run can read ahead
+  immediately. Single random probes and failed reads reset the prediction.
+  A zero prefetch budget disables lookahead, extended history and explicit
+  prefetching.
 - `Asset::prefetch_range` authenticates and decodes a range synchronously into a
   dedicated clock cache. The engine schedules that call on its existing task
   pool, so Core owns neither threads nor an async runtime. Default and
@@ -214,7 +371,9 @@ never performs garbage collection.
 
 `Package::trim` releases page, plaintext, prefetch, probation, and idle-handle
 caches together. Active cursors/read sessions retain their own active segment
-handle, reusable decode buffers and current/previous Streaming block window.
+handle, reusable decode and batch buffers, and the Streaming block window.
+`Asset::read_shared_at` shares decoded storage up to a single block boundary.
+An `AssetSlice` keeps that block alive across trims without copying the output.
 Trim does not invalidate those readers or reclaim caller-owned buffers, the
 catalog, thread-local codec state, or OS file cache. Cache budgets are not a
 whole-process memory limit.

@@ -3,7 +3,7 @@ use crate::{Error, Result};
 use hakutaku_core::format::LayoutKind;
 use hakutaku_core::{AccessClass, Availability, ProjectId};
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::Path;
 
 const MAGIC: &[u8; 8] = b"HAKBC002";
@@ -57,6 +57,10 @@ impl BuildCache {
             return Ok(None);
         }
         Ok(Self::parse(&bytes, project_id, release_sequence))
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
     }
 
     pub(crate) fn get(&self, path: &str) -> Option<&CachedEntry> {
@@ -208,8 +212,10 @@ pub(crate) fn save(
     let checksum = blake3::hash(&bytes);
     bytes.extend_from_slice(checksum.as_bytes());
     let temporary = path.with_extension(format!("cache.part-{}", std::process::id()));
-    std::fs::write(&temporary, bytes)?;
-    if let Err(error) = std::fs::rename(&temporary, path) {
+    let mut file = std::fs::File::create_new(&temporary)?;
+    let written = file.write_all(&bytes);
+    drop(file);
+    if let Err(error) = written.and_then(|()| std::fs::rename(&temporary, path)) {
         let _ = std::fs::remove_file(&temporary);
         return Err(error.into());
     }
@@ -364,6 +370,11 @@ mod tests {
         ];
         entries[2].1.compression = CompressionPolicy::Raw;
         save(&path, project, 7, &entries).unwrap();
+        let temporary = path.with_extension(format!("cache.part-{}", std::process::id()));
+        std::fs::write(&temporary, b"occupied").unwrap();
+        assert!(save(&path, project, 8, &entries).is_err());
+        assert_eq!(std::fs::read(&temporary).unwrap(), b"occupied");
+        std::fs::remove_file(temporary).unwrap();
         let loaded = BuildCache::load(&path, project, 7).unwrap().unwrap();
         assert_eq!(loaded.get("b").unwrap().chunks.len(), 1);
         assert_eq!(loaded.get("c").unwrap().compression, CompressionPolicy::Raw);

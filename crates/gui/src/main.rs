@@ -1273,10 +1273,7 @@ fn inspect_release(
     }
     Ok(ReleaseSummary {
         sequence: package.release_sequence(),
-        assets: package
-            .list_assets()
-            .map_err(|error| error.to_string())?
-            .len(),
+        assets: package.asset_count(),
         segments: package.list_segments().map_err(|error| error.to_string())?,
     })
 }
@@ -1353,6 +1350,9 @@ fn copy_new_file(source: &Path, target: &Path, private: bool) -> Result<(), Stri
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(if private { 0o600 } else { 0o666 });
     }
+    // On Windows the destination directory supplies the inherited ACL.
+    #[cfg(not(unix))]
+    let _ = private;
     let mut target_file = options.open(target).map_err(|error| error.to_string())?;
     let result = (|| {
         std::io::copy(&mut source, &mut target_file).map_err(|error| error.to_string())?;

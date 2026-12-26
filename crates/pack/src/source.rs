@@ -1,14 +1,14 @@
 use crate::identity::{is_hakutaku_key_file, is_hakutaku_key_magic};
 use crate::{Error, Result};
-use hakutaku_core::AccessClass;
 use hakutaku_core::format::{Codec, LayoutKind, validate_canonical_path};
+use hakutaku_core::{AccessClass, Package};
 use std::fs::{File, Metadata};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-const STREAM_BLOCK: usize = 256 * 1024;
-const AUDIO_BLOCK: usize = 64 * 1024;
+const VIDEO_BLOCK: usize = 256 * 1024;
+const AUDIO_BLOCK: usize = 8 * 1024;
 const SHORT_AUDIO_LIMIT: u64 = 1024 * 1024;
 pub(crate) const BULK_BLOCK: usize = 1024 * 1024;
 pub(crate) const HOT_FILE_LIMIT: u64 = 32 * 1024;
@@ -76,24 +76,42 @@ impl SourceStamp {
 }
 
 impl SourceFile {
-    pub(crate) fn open_verified(&self) -> Result<File> {
+    pub(crate) fn open_checked(&self) -> Result<File> {
         let file = File::open(&self.host_path)?;
         self.validate_open_file(&file)?;
-        let mut magic = [0_u8; 8];
-        let mut reader = &file;
-        let is_key = match reader.read_exact(&mut magic) {
-            Ok(()) => is_hakutaku_key_magic(&magic),
-            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => false,
-            Err(error) => return Err(error.into()),
-        };
-        reader.seek(SeekFrom::Start(0))?;
-        if is_key {
-            return Err(Error::InvalidInput(format!(
-                "Hakutaku key material cannot be packaged as a resource: {}",
-                self.host_path.display()
-            )));
-        }
         Ok(file)
+    }
+
+    // Check the actual bytes passed to the packer. All first chunks must
+    // include the complete magic when the source is at least eight bytes.
+    pub(crate) fn read_chunk(
+        &self,
+        file: &mut File,
+        offset: u64,
+        buffer: &mut [u8],
+    ) -> Result<usize> {
+        let remaining = self
+            .len
+            .checked_sub(offset)
+            .ok_or_else(|| Error::InvalidInput("source offset exceeds file length".into()))?;
+        if buffer.is_empty() && remaining > 0 {
+            return Err(Error::InvalidInput("empty source buffer".into()));
+        }
+        let len = remaining.min(buffer.len() as u64) as usize;
+        let bytes = &mut buffer[..len];
+        file.read_exact(bytes)?;
+        if offset == 0 && self.len >= 8 {
+            let magic = bytes
+                .first_chunk::<8>()
+                .ok_or_else(|| Error::InvalidInput("first source buffer is too small".into()))?;
+            if is_hakutaku_key_magic(magic) {
+                return Err(Error::InvalidInput(format!(
+                    "Hakutaku key material cannot be packaged as a resource: {}",
+                    self.host_path.display()
+                )));
+            }
+        }
+        Ok(len)
     }
 
     pub(crate) fn validate_open_file(&self, file: &File) -> Result<()> {
@@ -104,6 +122,33 @@ impl SourceFile {
             )));
         }
         Ok(())
+    }
+
+    pub(crate) fn matches_asset(
+        &self,
+        package: &Package,
+        source_buffer: &mut [u8],
+        release_buffer: &mut [u8],
+    ) -> Result<bool> {
+        let asset = package.asset(&self.logical_path)?;
+        if asset.len() != self.len {
+            return Ok(false);
+        }
+        let mut source_file = self.open_checked()?;
+        let mut released = asset.cursor();
+        let mut offset = 0;
+        let capacity = source_buffer.len().min(release_buffer.len());
+        while offset < self.len {
+            let chunk =
+                self.read_chunk(&mut source_file, offset, &mut source_buffer[..capacity])?;
+            released.read_exact(&mut release_buffer[..chunk])?;
+            if source_buffer[..chunk] != release_buffer[..chunk] {
+                return Ok(false);
+            }
+            offset += chunk as u64;
+        }
+        self.validate_open_file(&source_file)?;
+        Ok(true)
     }
 
     pub(crate) const fn stamp(&self) -> SourceStamp {
@@ -169,7 +214,7 @@ pub(crate) fn classify(source: &SourceFile) -> SourceClass {
         };
         return SourceClass {
             layout: LayoutKind::Fixed,
-            fixed_block_len: if audio { AUDIO_BLOCK } else { STREAM_BLOCK } as u32,
+            fixed_block_len: if audio { AUDIO_BLOCK } else { VIDEO_BLOCK } as u32,
             access,
             compression,
         };
@@ -200,14 +245,25 @@ pub(crate) fn classify(source: &SourceFile) -> SourceClass {
 }
 
 pub(crate) fn collect_files(root: &Path) -> Result<Vec<SourceFile>> {
+    inventory(root, true)
+}
+
+// Strict packing inspects magic on the first actual read of each source.
+// Preview and cache hits can skip payload reads, so inspect during inventory.
+pub(crate) fn inventory(root: &Path, inspect_headers: bool) -> Result<Vec<SourceFile>> {
     let root = root.canonicalize()?;
     let mut files = Vec::new();
-    collect_directory(&root, &root, &mut files)?;
+    collect_directory(&root, &root, &mut files, inspect_headers)?;
     files.sort_by(|left, right| left.logical_path.cmp(&right.logical_path));
     Ok(files)
 }
 
-fn collect_directory(root: &Path, directory: &Path, files: &mut Vec<SourceFile>) -> Result<()> {
+fn collect_directory(
+    root: &Path,
+    directory: &Path,
+    files: &mut Vec<SourceFile>,
+    inspect_headers: bool,
+) -> Result<()> {
     for entry in std::fs::read_dir(directory)? {
         let entry = entry?;
         let file_type = entry.file_type()?;
@@ -219,9 +275,9 @@ fn collect_directory(root: &Path, directory: &Path, files: &mut Vec<SourceFile>)
             )));
         }
         if file_type.is_dir() {
-            collect_directory(root, &host_path, files)?;
+            collect_directory(root, &host_path, files, inspect_headers)?;
         } else if file_type.is_file() {
-            if is_hakutaku_key_file(&host_path)? {
+            if inspect_headers && is_hakutaku_key_file(&host_path)? {
                 return Err(Error::InvalidInput(format!(
                     "Hakutaku key material cannot be packaged as a resource: {}",
                     host_path.display()
@@ -262,7 +318,7 @@ mod tests {
     }
 
     #[test]
-    fn verified_open_rechecks_key_magic_on_the_open_handle() {
+    fn first_chunk_rechecks_key_magic_on_the_open_handle() {
         let root = scratch("magic");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
@@ -275,7 +331,16 @@ mod tests {
             len: metadata.len(),
             stamp: SourceStamp::from_metadata(&metadata),
         };
-        assert!(source.open_verified().is_err());
+        let mut file = source.open_checked().unwrap();
+        assert!(source.read_chunk(&mut file, 0, &mut [0; 32]).is_err());
+        let mut file = source.open_checked().unwrap();
+        assert!(source.read_chunk(&mut file, 0, &mut []).is_err());
+        assert!(source.read_chunk(&mut file, 0, &mut [0; 7]).is_err());
+        assert!(
+            source
+                .read_chunk(&mut file, source.len + 1, &mut [0; 8])
+                .is_err()
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 

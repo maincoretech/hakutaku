@@ -1,8 +1,8 @@
 use hakutaku_core::crypto::{self, Aes256Key, ProjectKeys};
 use hakutaku_core::format::{Catalog, Codec, SnapshotHeader, map_page_record, validate_map_page};
 use hakutaku_core::{
-    AccessClass, Availability, Error as CoreError, OpenPolicy, Package, PositionedFile,
-    ResourceBudget, SegmentId, SegmentSource,
+    AccessClass, Availability, Error as CoreError, FileRegion, LocalFile, MemoryFile, OpenPolicy,
+    Package, PositionedFile, ResourceBudget, SegmentId, SegmentSource,
 };
 use hakutaku_pack::{Identity, PackOptions, pack_directory};
 use std::collections::HashMap;
@@ -31,6 +31,112 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+#[test]
+fn embedded_snapshot_scans_each_metadata_page_once_per_pass_without_a_cache() {
+    let scratch = Scratch::new();
+    let input = scratch.0.join("input");
+    let output = scratch.0.join("release");
+    std::fs::create_dir(&input).unwrap();
+    // Cross both map and reuse page boundaries and end on partial pages.
+    let count = hakutaku_core::format::REUSE_PER_PAGE + 3;
+    for index in 0..count {
+        std::fs::write(input.join(format!("{index:04}.txt")), index.to_string()).unwrap();
+    }
+    let identity = Identity::generate().unwrap();
+    let report = pack_directory(&PackOptions::new(&input, &output), &identity).unwrap();
+    assert_eq!(report.block_count as usize, count);
+    let snapshot = std::fs::read(output.join("game.haku")).unwrap();
+    let header = SnapshotHeader::parse(&snapshot).unwrap();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let container = [b"prefix".as_slice(), &snapshot, b"suffix"].concat();
+    let backend = Arc::new(CountingFile {
+        bytes: container.into(),
+        reads: Arc::clone(&reads),
+        max_read: usize::MAX,
+    });
+    let region = FileRegion::new(backend, 6, snapshot.len() as u64).unwrap();
+    let package = Package::open(
+        Arc::new(region),
+        Arc::new(hakutaku_core::DirectorySegmentSource::new(
+            output.join("data"),
+        )),
+        identity.root_key(),
+        identity.public_key(),
+        ResourceBudget::cache_disabled(),
+        OpenPolicy::TrustFirstRelease,
+    )
+    .unwrap();
+    assert_eq!(package.asset_count(), count);
+    reads.store(0, Ordering::Relaxed);
+    package.verify_metadata().unwrap();
+    assert_eq!(reads.swap(0, Ordering::Relaxed), header.page_count as usize);
+    assert_eq!(package.reuse_records().unwrap().len(), count);
+    assert_eq!(reads.swap(0, Ordering::Relaxed), header.page_count as usize);
+    package.verify().unwrap();
+    let maps = count.div_ceil(hakutaku_core::format::BLOCKS_PER_MAP_PAGE);
+    assert_eq!(
+        reads.load(Ordering::Relaxed),
+        header.page_count as usize + maps
+    );
+}
+
+#[test]
+fn embedded_segment_uses_an_owned_handle_and_relative_offsets() {
+    struct EmbeddedSegment(SegmentId, Arc<FileRegion>);
+    impl SegmentSource for EmbeddedSegment {
+        fn open(&self, id: SegmentId) -> hakutaku_core::Result<Arc<dyn PositionedFile>> {
+            if self.0 != id {
+                return Err(CoreError::SegmentUnavailable(id));
+            }
+            Ok(self.1.clone())
+        }
+    }
+
+    let scratch = Scratch::new();
+    let input = scratch.0.join("input");
+    let output = scratch.0.join("release");
+    std::fs::create_dir(&input).unwrap();
+    let content = pseudo_random_bytes(320_000);
+    std::fs::write(input.join("voice.opus"), &content).unwrap();
+    let identity = Identity::generate().unwrap();
+    pack_directory(&PackOptions::new(&input, &output), &identity).unwrap();
+    let snapshot = output.join("game.haku");
+    let local = Package::open_directory(
+        &snapshot,
+        output.join("data"),
+        identity.root_key(),
+        identity.public_key(),
+        ResourceBudget::default(),
+        OpenPolicy::TrustFirstRelease,
+    )
+    .unwrap();
+    let id = local.segment_ids().unwrap()[0];
+    let bytes = std::fs::read(
+        output
+            .join("data")
+            .join(hakutaku_core::segment_file_name(id)),
+    )
+    .unwrap();
+    let container = scratch.0.join("container");
+    std::fs::write(&container, [b"abc".as_slice(), &bytes, b"XYZ"].concat()).unwrap();
+    let file = LocalFile::from_file(std::fs::File::open(container).unwrap()).unwrap();
+    let region = FileRegion::new(Arc::new(file), 3, bytes.len() as u64).unwrap();
+    let package = Package::open(
+        Arc::new(MemoryFile(std::fs::read(snapshot).unwrap().into())),
+        Arc::new(EmbeddedSegment(id, Arc::new(region))),
+        identity.root_key(),
+        identity.public_key(),
+        ResourceBudget::cache_disabled(),
+        OpenPolicy::TrustFirstRelease,
+    )
+    .unwrap();
+    package.verify().unwrap();
+    assert_eq!(
+        package.asset("voice.opus").unwrap().read().unwrap(),
+        content
+    );
 }
 
 #[test]
@@ -289,6 +395,7 @@ fn streaming_cursor_keeps_the_previous_block_for_short_backward_seeks() {
         Arc::new(CountingSegments {
             segments,
             reads: Arc::clone(&reads),
+            max_read: usize::MAX,
         }),
         identity.root_key(),
         identity.public_key(),
@@ -867,24 +974,6 @@ fn pseudo_random_bytes(len: usize) -> Vec<u8> {
         .collect()
 }
 
-struct MemoryFile(Arc<[u8]>);
-
-impl PositionedFile for MemoryFile {
-    fn len(&self) -> hakutaku_core::Result<u64> {
-        Ok(self.0.len() as u64)
-    }
-
-    fn read_exact_at(&self, offset: u64, destination: &mut [u8]) -> hakutaku_core::Result<()> {
-        let start = usize::try_from(offset).map_err(|_| CoreError::InvalidRange)?;
-        let end = start
-            .checked_add(destination.len())
-            .ok_or(CoreError::InvalidRange)?;
-        let source = self.0.get(start..end).ok_or(CoreError::InvalidRange)?;
-        destination.copy_from_slice(source);
-        Ok(())
-    }
-}
-
 struct MemorySegments(HashMap<SegmentId, Arc<[u8]>>);
 
 impl SegmentSource for MemorySegments {
@@ -900,6 +989,7 @@ impl SegmentSource for MemorySegments {
 struct CountingSegments {
     segments: HashMap<SegmentId, Arc<[u8]>>,
     reads: Arc<AtomicUsize>,
+    max_read: usize,
 }
 
 impl SegmentSource for CountingSegments {
@@ -911,6 +1001,7 @@ impl SegmentSource for CountingSegments {
                 Arc::new(CountingFile {
                     bytes,
                     reads: Arc::clone(&self.reads),
+                    max_read: self.max_read,
                 }) as Arc<dyn PositionedFile>
             })
             .ok_or(CoreError::SegmentUnavailable(id))
@@ -920,6 +1011,7 @@ impl SegmentSource for CountingSegments {
 struct CountingFile {
     bytes: Arc<[u8]>,
     reads: Arc<AtomicUsize>,
+    max_read: usize,
 }
 
 impl PositionedFile for CountingFile {
@@ -929,6 +1021,9 @@ impl PositionedFile for CountingFile {
 
     fn read_exact_at(&self, offset: u64, destination: &mut [u8]) -> hakutaku_core::Result<()> {
         self.reads.fetch_add(1, Ordering::Relaxed);
+        if destination.len() > self.max_read {
+            return Err(CoreError::InvalidRange);
+        }
         let start = usize::try_from(offset).map_err(|_| CoreError::InvalidRange)?;
         let end = start
             .checked_add(destination.len())
@@ -1019,4 +1114,249 @@ fn migration_floor_and_consolidation_preserve_release_order_and_live_content() {
     assert_eq!(same.release_sequence, 900);
     floor_only.release_sequence_floor = 0;
     assert!(pack_directory(&floor_only, &identity).is_err());
+}
+
+#[test]
+fn streaming_reads_coalesce_and_adapt_without_crossing_a_seek_or_a_bad_block() {
+    const BLOCK: usize = 8 * 1024;
+    let scratch = Scratch::new();
+    let input = scratch.0.join("input");
+    let output = scratch.0.join("release");
+    std::fs::create_dir_all(input.join("bgm")).unwrap();
+    let audio = pseudo_random_bytes(32 * BLOCK);
+    std::fs::write(input.join("bgm/music.opus"), &audio).unwrap();
+    let identity = Identity::generate().unwrap();
+    let report = pack_directory(&PackOptions::new(&input, &output), &identity).unwrap();
+    assert_eq!(report.block_count, 32);
+    let local = Package::open_directory(
+        output.join("game.haku"),
+        output.join("data"),
+        identity.root_key(),
+        identity.public_key(),
+        ResourceBudget::default(),
+        OpenPolicy::TrustFirstRelease,
+    )
+    .unwrap();
+    let id = local.segment_ids().unwrap()[0];
+    let original = std::fs::read(
+        output
+            .join("data")
+            .join(hakutaku_core::segment_file_name(id)),
+    )
+    .unwrap();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let open = |bytes: Vec<u8>, budget, max_read| {
+        Package::open(
+            Arc::new(MemoryFile(
+                std::fs::read(output.join("game.haku")).unwrap().into(),
+            )),
+            Arc::new(CountingSegments {
+                segments: HashMap::from([(id, Arc::from(bytes))]),
+                reads: reads.clone(),
+                max_read,
+            }),
+            identity.root_key(),
+            identity.public_key(),
+            budget,
+            OpenPolicy::TrustFirstRelease,
+        )
+        .unwrap()
+        .asset("bgm/music.opus")
+        .unwrap()
+    };
+    let asset = open(original.clone(), ResourceBudget::default(), usize::MAX);
+    assert_eq!(asset.read().unwrap(), audio);
+    assert_eq!(reads.swap(0, Ordering::Relaxed), 3); // header and two bounded ranges
+    let mut session = asset.read_session();
+    let mut buf = [0; BLOCK];
+    for index in 0..4 {
+        session.read_at((index * BLOCK) as u64, &mut buf).unwrap();
+        assert_eq!(buf, audio[index * BLOCK..(index + 1) * BLOCK]);
+    }
+    assert_eq!(reads.swap(0, Ordering::Relaxed), 3);
+    for index in [11, 12] {
+        session.read_at((index * BLOCK) as u64, &mut buf).unwrap();
+        assert_eq!(buf, audio[index * BLOCK..(index + 1) * BLOCK]);
+    }
+    assert_eq!(reads.swap(0, Ordering::Relaxed), 2);
+    // A seek into the preceding block must not fetch the cached neighbor again.
+    let mut seeks = asset.read_session();
+    let mut pair = [0; 2];
+    for index in [1, 4, 7, 1] {
+        seeks.read_at((index * BLOCK) as u64, &mut pair).unwrap();
+        assert_eq!(pair, audio[index * BLOCK..index * BLOCK + 2]);
+    }
+    assert_eq!(reads.swap(0, Ordering::Relaxed), 3);
+    seeks.read_at((BLOCK - 1) as u64, &mut pair).unwrap();
+    assert_eq!(pair, audio[BLOCK - 1..BLOCK + 1]);
+    assert_eq!(reads.swap(0, Ordering::Relaxed), 1);
+    // Resuming sequential reads releases the extended seek history.
+    seeks.read_at((BLOCK + 1) as u64, &mut pair).unwrap();
+    seeks.read_at((7 * BLOCK) as u64, &mut pair).unwrap();
+    assert_eq!(reads.swap(0, Ordering::Relaxed), 1);
+    // Half-block reads get the same whole-block lookahead as aligned reads.
+    let mut partial = asset.read_session();
+    for index in 0..6 {
+        let offset = index * BLOCK / 2;
+        partial
+            .read_at(offset as u64, &mut buf[..BLOCK / 2])
+            .unwrap();
+        assert_eq!(&buf[..BLOCK / 2], &audio[offset..offset + BLOCK / 2]);
+    }
+    assert_eq!(reads.swap(0, Ordering::Relaxed), 2);
+    // Two equal bursts teach the session how far to read after a seek.
+    let mut bursts = asset.read_session();
+    for (start, expected_calls) in [(0, 3), (8, 3), (16, 1), (24, 1)] {
+        for index in start..start + 4 {
+            bursts.read_at((index * BLOCK) as u64, &mut buf).unwrap();
+            assert_eq!(buf, audio[index * BLOCK..(index + 1) * BLOCK]);
+        }
+        assert_eq!(reads.swap(0, Ordering::Relaxed), expected_calls);
+    }
+    // A shorter burst invalidates the prediction.
+    bursts.read_at(0, &mut buf).unwrap();
+    reads.store(0, Ordering::Relaxed);
+    for index in [8, 9] {
+        bursts.read_at((index * BLOCK) as u64, &mut buf).unwrap();
+    }
+    assert_eq!(reads.swap(0, Ordering::Relaxed), 2);
+    let bounded = open(
+        original.clone(),
+        ResourceBudget {
+            prefetch_cache_bytes: 3 * BLOCK,
+            ..ResourceBudget::default()
+        },
+        usize::MAX,
+    );
+    let mut bounded_session = bounded.read_session();
+    for index in [1, 4, 7, 1, 10, 4] {
+        bounded_session
+            .read_at((index * BLOCK) as u64, &mut pair)
+            .unwrap();
+        assert_eq!(pair, audio[index * BLOCK..index * BLOCK + 2]);
+    }
+    assert_eq!(reads.swap(0, Ordering::Relaxed), 6); // header, five misses
+    let slice = asset
+        .read_shared_at((BLOCK - 2) as u64, 8)
+        .unwrap()
+        .unwrap();
+    assert_eq!(slice.as_ref(), &audio[BLOCK - 2..BLOCK]);
+    assert!(asset.read_shared_at(asset.len(), 1).unwrap().is_none());
+    assert!(asset.read_shared_at(asset.len() + 1, 0).is_err());
+    assert!(asset.read_shared_at(0, 0).unwrap().is_none());
+
+    reads.store(0, Ordering::Relaxed);
+    asset.prefetch_range(0, audio.len()).unwrap();
+    assert_eq!(reads.load(Ordering::Relaxed), 2);
+    assert_eq!(asset.read().unwrap(), audio);
+    assert_eq!(reads.swap(0, Ordering::Relaxed), 2);
+
+    let limited = open(
+        original.clone(),
+        ResourceBudget::cache_disabled(),
+        BLOCK + 16,
+    );
+    assert_eq!(limited.read().unwrap(), audio);
+    assert_eq!(reads.swap(0, Ordering::Relaxed), 34); // header, one failed batch, 32 blocks
+    let mut unbuffered = limited.read_session();
+    for index in 0..4 {
+        unbuffered
+            .read_at((index * BLOCK) as u64, &mut buf)
+            .unwrap();
+        assert_eq!(buf, audio[index * BLOCK..(index + 1) * BLOCK]);
+    }
+    assert_eq!(reads.swap(0, Ordering::Relaxed), 5); // header and four demand reads
+
+    let mut damaged = original;
+    *damaged.last_mut().unwrap() ^= 1;
+    let broken = open(damaged, ResourceBudget::default(), usize::MAX);
+    let mut cursor = broken.cursor();
+    cursor.seek(SeekFrom::Start((28 * BLOCK) as u64)).unwrap();
+    for _ in 0..3 {
+        cursor.read_exact(&mut buf).unwrap();
+    }
+    assert_eq!(buf, audio[30 * BLOCK..31 * BLOCK]);
+    assert!(cursor.read_exact(&mut buf).is_err());
+    assert_eq!(cursor.position(), (31 * BLOCK) as u64);
+    assert!(broken.read().is_err());
+    assert!(broken.read_shared_at((31 * BLOCK) as u64, 1).is_err());
+}
+
+#[test]
+fn shared_views_survive_trim_and_async_reads_use_the_host_queue() {
+    use hakutaku_core::{ReadExecutor, Result as CoreResult};
+    use std::task::{Context, Poll, Waker};
+
+    struct Queue(std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>);
+    impl ReadExecutor for Queue {
+        fn submit<T: Send + 'static>(
+            &self,
+            job: impl FnOnce() -> CoreResult<T> + Send + 'static,
+        ) -> impl Future<Output = CoreResult<T>> + Send {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut queued = Some((self.0.clone(), job, tx));
+            std::future::poll_fn(move |cx| {
+                if let Some((queue, job, tx)) = queued.take() {
+                    let waker = cx.waker().clone();
+                    queue
+                        .send(Box::new(move || {
+                            let _ = tx.send(job());
+                            waker.wake();
+                        }))
+                        .unwrap();
+                }
+                match rx.try_recv() {
+                    Ok(result) => Poll::Ready(result),
+                    Err(_) => Poll::Pending,
+                }
+            })
+        }
+    }
+    let scratch = Scratch::new();
+    let input = scratch.0.join("input");
+    let output = scratch.0.join("release");
+    std::fs::create_dir_all(&input).unwrap();
+    std::fs::write(input.join("story"), b"hello").unwrap();
+    let identity = Identity::generate().unwrap();
+    pack_directory(&PackOptions::new(&input, &output), &identity).unwrap();
+    let package = Package::open_directory(
+        output.join("game.haku"),
+        output.join("data"),
+        identity.root_key(),
+        identity.public_key(),
+        ResourceBudget::default(),
+        OpenPolicy::TrustFirstRelease,
+    )
+    .unwrap();
+    let asset = package.asset("story").unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let queue = Queue(tx);
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut read = std::pin::pin!(asset.read_at_async(&queue, 2, 100));
+    assert!(read.as_mut().poll(&mut cx).is_pending());
+    std::thread::spawn(rx.recv().unwrap()).join().unwrap();
+    assert!(matches!(read.as_mut().poll(&mut cx), Poll::Ready(Ok(bytes)) if bytes == b"llo"));
+    let mut prefetch = std::pin::pin!(asset.prefetch_range_async(&queue, 0, 3));
+    assert!(prefetch.as_mut().poll(&mut cx).is_pending());
+    rx.recv().unwrap()();
+    assert!(matches!(
+        prefetch.as_mut().poll(&mut cx),
+        Poll::Ready(Ok(()))
+    ));
+    let a = asset.read_shared_at(1, 4).unwrap().unwrap();
+    let b = asset.read_shared_at(1, 4).unwrap().unwrap();
+    assert!(std::ptr::eq(a.as_ref(), b.as_ref()));
+    package.trim();
+    assert_eq!(a.as_ref(), b"ello");
+    let mut cancelled = Box::pin(asset.read_at_async(&queue, 0, 5));
+    assert!(cancelled.as_mut().poll(&mut cx).is_pending());
+    drop(cancelled);
+    rx.recv().unwrap()();
+    assert!(matches!(
+        std::pin::pin!(asset.read_at_async(&queue, 9, 1)).poll(&mut cx),
+        Poll::Ready(Err(CoreError::InvalidRange))
+    ));
+    assert!(
+        matches!(std::pin::pin!(asset.read_at_async(&queue, 5, 1)).poll(&mut cx), Poll::Ready(Ok(v)) if v.is_empty())
+    );
 }
